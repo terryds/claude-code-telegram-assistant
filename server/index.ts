@@ -170,7 +170,11 @@ function stripHtml(html: string): string {
 }
 
 /** The slice of Bun.Server the API needs (the full type is generic across bun-types versions). */
-type RequestIPServer = { requestIP(req: Request): { address: string } | null };
+type RequestIPServer = {
+  requestIP(req: Request): { address: string } | null;
+  /** Bun: per-request idle timeout in seconds (0 disables). */
+  timeout?(req: Request, seconds: number): void;
+};
 
 /**
  * Auth setup + the cached status + when the host sign-in lapses — everything
@@ -183,6 +187,9 @@ async function authSummary(id: Parameters<typeof getAuthConfig>[0]) {
     login_expires_at: await hostLoginExpiresAt(),
   };
 }
+
+// Must exceed startClaudeLogin's 25s wait for the CLI, with headroom.
+const CLAUDE_LOGIN_START_TIMEOUT_S = 35;
 
 async function handleApi(req: Request, url: URL, server?: RequestIPServer): Promise<Response> {
   const p = url.pathname.replace(/^\/api/, '') || '/';
@@ -321,6 +328,11 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
   // Claude subscription sign-in, driven from the dashboard (no terminal).
   // Start → returns the authorize URL; the user authorizes and pastes the code.
   if (p === '/auth/claude-login/start' && m === 'POST') {
+    // This request legitimately sits silent for up to 25s while the CLI boots
+    // and prints its URL. Bun's default 10s idle timeout would drop the
+    // connection first (a 502 behind a proxy), so raise it for this request
+    // only — every other route keeps the default.
+    server?.timeout?.(req, CLAUDE_LOGIN_START_TIMEOUT_S);
     try {
       return json(await startClaudeLogin());
     } catch (e) {
