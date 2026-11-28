@@ -1,0 +1,48 @@
+# Typecheck and tests on Linux — the platform the relay actually runs on.
+#
+# The bin/bg tests (server/bg.test.ts) start, signal and kill real processes,
+# and that is the part that differs between a developer's Mac and the VM
+# (process start time comes from /proc here, from `ps` there). Running them on
+# Ubuntu for every PR is what keeps "works on my machine" from being the only
+# evidence.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Tool versions
+        run: |
+          bun --version
+          bash --version | head -1
+          jq --version
+          ps --version
+          python3 --version
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        run: bun test server

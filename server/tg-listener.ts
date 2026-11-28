@@ -53,6 +53,11 @@ import {
   formatLowMemoryWarning,
   shouldWarnChat,
 } from './host-memory.ts';
+import {
+  formatBackgroundTasksContext,
+  listBackgroundTasks,
+  takeNewOutcomes,
+} from './background-tasks.ts';
 import { startUpdate } from './updater.ts';
 import { listSkills } from './skills.ts';
 import { nextRunAt, isJobRunning } from './jobs.ts';
@@ -347,7 +352,8 @@ async function sendStep(step: EngineStep, target: SendTarget): Promise<void> {
  */
 const ANSWER_FIRST_HINT =
   'Answer any question in this message before starting slow work; a command that may run longer ' +
-  'than a few minutes must be started detached and report back with bin/notify, never run in the foreground.';
+  'than a few minutes must be started with bin/bg (it runs detached and reports back by itself), ' +
+  'never run in the foreground.';
 
 type ActiveRun = {
   abort: AbortController;
@@ -517,6 +523,26 @@ function startEngineRun(
       }
     } catch (err) {
       console.warn('[telegram] host memory check failed:', err);
+    }
+
+    // Background work started in earlier turns (bin/bg): say what is still
+    // running, what ended without anyone being told, and — for a group
+    // topic, whose notices are not queued as agent context — what reported
+    // here since the last turn. The agent then checks or stops it through
+    // bin/bg instead of guessing from `ps`.
+    try {
+      const tasks = await listBackgroundTasks();
+      const here = { chatId: target.chatId, threadId: target.threadId ?? null };
+      const note = formatBackgroundTasksContext(
+        tasks,
+        here,
+        sessionKey === CLAUDE_SESSION_KEY,
+        Date.now(),
+        takeNewOutcomes(tasks, here, sessionKey)
+      );
+      if (note && !abort.signal.aborted) prompt = `${note}\n\n${prompt}`;
+    } catch (err) {
+      console.warn('[telegram] background task check failed:', err);
     }
 
     let result: EngineResult;
@@ -1139,11 +1165,11 @@ async function processUpdate(upd: TelegramUpdate, expectedChatId: string | null)
               : topicThreadId
           }`
         : '';
-    const notifyHint =
+    const targetFlags =
       topicThreadId != null
-        ? `bin/notify --chat ${incomingChatId} --thread ${topicThreadId}`
-        : `bin/notify --chat ${incomingChatId}`;
-    prompt = `(This message comes from the Telegram group "${title}"${topicPart} — your reply goes back there. To message this conversation later, e.g. from a detached job, use \`${notifyHint}\`. ${ANSWER_FIRST_HINT})\n\n${prompt}`;
+        ? `--chat ${incomingChatId} --thread ${topicThreadId}`
+        : `--chat ${incomingChatId}`;
+    prompt = `(This message comes from the Telegram group "${title}"${topicPart} — your reply goes back there. To message this conversation later use \`bin/notify ${targetFlags}\`; give a background task the same flags (\`bin/bg start <name> ${targetFlags} -- …\`) so it reports here. ${ANSWER_FIRST_HINT})\n\n${prompt}`;
   } else {
     prompt = `(${ANSWER_FIRST_HINT})\n\n${prompt}`;
   }

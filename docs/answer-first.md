@@ -26,34 +26,30 @@ That is damage control; the rules below are the plan.
    decide whether extra work is needed. Never make the answer wait on a build,
    deploy, test suite, sync, or download.
 
-2. **Anything that might exceed ~5 minutes runs detached.** Builds, full test
-   suites, backfills, large downloads, package/model installs, scrapes — start
-   them with `setsid nohup` so they outlive the turn, and have the job report
-   back with `bin/notify` when it finishes. Resolve absolute paths while the
-   turn is alive:
+2. **Anything that might exceed ~5 minutes runs as a background task.**
+   Builds, full test suites, backfills, large downloads, package/model
+   installs, renders, scrapes — start them with `bin/bg`. It detaches the
+   work so it outlives the turn and reports the outcome itself when the work
+   ends: success or failure, with the exit status and the last log lines.
 
    ```bash
-   N="$PWD/bin/notify"
-   # Private chat: bin/notify with no target flags reaches the user.
-   # Group topic: the context line at the top of the message gives the exact
-   # `bin/notify --chat <id> --thread <id>` to use — append it to "$N" below.
-   setsid nohup bash -c "
-     cd /path/to/project
-     if bun run build > build.log 2>&1; then
-       \"$N\" '✅ Build finished — ready to test.'
-     else
-       { echo '❌ Build failed. Last lines:'; tail -20 build.log; } | \"$N\"
-     fi
-   " >/dev/null 2>&1 < /dev/null &
+   # Private chat: no target flags needed.
+   bin/bg start shop-build --cwd /path/to/project -- bun run build
+   # Group topic: add the `--chat <id> --thread <id>` from the context line
+   # at the top of the message, so the report lands in that topic.
+   bin/bg start shop-build --cwd /path/to/project --chat <id> --thread <id> -- bun run build
    ```
 
-   Then say in the reply that it is running detached and will report back,
-   with a rough ETA. Do not poll or `sleep` waiting for it.
+   Then say in the reply that it is running in the background and will
+   report back, with a rough ETA. Do not poll or `sleep` waiting for it. Do
+   not write your own `&& notify ✅ || notify ❌` wrapper, and never stop or
+   restart background work with `pkill` — use `bin/bg stop` / `restart`.
+   Full contract: `docs/background-tasks.md`.
 
 3. **Never end a turn with a non-answer.** "No response requested.", a bare
    "Done.", or an empty message are failures. If a tool call was killed at its
-   time limit, say so and say what you did about it (restarted detached, or
-   what the user should decide). With genuinely nothing to add, confirm what
+   time limit, say so and say what you did about it (restarted with `bin/bg`,
+   or what the user should decide). With genuinely nothing to add, confirm what
    the user said in one line instead of staying silent.
 
 4. **If a long foreground command is unavoidable** (it must finish before the
