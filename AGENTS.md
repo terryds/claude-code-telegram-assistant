@@ -90,16 +90,55 @@ stub ("No response requested.") gets a "finished without answering" notice
 from the relay instead, but that is damage control.
 
 1. **Answer the question first**, before any slow work.
-2. **Anything that might take over ~5 min runs detached** (`setsid nohup …`)
-   and reports back via `bin/notify` when done (in a group topic, use the
-   `bin/notify --chat … --thread …` given in the message's context line). Say
-   in your reply that it is running detached, with a rough ETA; never poll.
+2. **Anything that might take over ~5 min runs as a background task**:
+   `bin/bg start <name> -- <command>` (next section). It outlives your turn
+   and reports the outcome itself — success or failure, with the exit status
+   and last log lines (in a group topic, add the `--chat … --thread …` given
+   in the message's context line). Say in your reply that it is running in
+   the background, with a rough ETA; never poll.
 3. **Never end a turn with a non-answer** — if a tool call hit its time
    limit, say so and say what you did about it.
 4. Unavoidable long foreground command: send a short interim line with
    `bin/notify` first and keep it under the cap (`timeout 240 …`).
 
-Full rules and a copy-paste detached-job template: `docs/answer-first.md`.
+Full rules: `docs/answer-first.md`.
+
+## Background work: `bin/bg`, never `nohup` + `pkill`
+
+Work you start in the background outlives your turn, so a *later* turn has to
+check on it, restart it or stop it. By hand that has gone wrong every way it
+can: a `pkill -f` that killed the agent's own run mid-reply, a restart that
+killed a build's worker while its wrapper carried on and posted an empty
+error, a script edited while a task was executing it, failures nobody noticed.
+
+```bash
+bin/bg start ep12-render --cwd ~/video -- bash render.sh ep12
+bin/bg start site-build -- 'cd ~/site && bun install && bun run build'   # shell syntax: ONE quoted string
+bin/bg list | status <name> | logs <name>     # running / succeeded / failed (exit code) / stopped / lost
+bin/bg stop <name> | restart <name>           # the WHOLE task; a stop posts no failure message
+```
+
+- **Start every background task with `bin/bg start`**, never bare `nohup`,
+  `setsid` or `&`. One name per piece of work, reused: `start` refuses while
+  that name is running — use `restart`, don't start a twin.
+- **Never `pkill`, `killall` or `kill <a pid from ps>` on background work.**
+  A pattern hits every process whose command line happens to contain it —
+  that has included the agent's own run — and killing one process leaves the
+  rest of the task carrying on. `bin/bg stop` signals exactly that task and
+  refuses if you are running inside it.
+- **Don't hand-roll the report** (`&& notify ✅ || notify ❌`): `bin/bg` posts
+  the outcome itself. Print what the user should see as the command's last
+  lines. `--quiet` drops the success message; a failure is always reported.
+- **Scripts**: a shell script given as a word runs from a frozen copy, so
+  editing it is safe and `restart` applies the edit. `start` prints
+  `IN PLACE:` for the exceptions (a script that reads `$0`/`BASH_SOURCE`, or
+  one named inside a quoted command string) — don't edit those while the
+  task runs.
+- To learn how something went, ask `bin/bg`, not `ps`. Running tasks are
+  listed at the top of your prompt. `bin/bg` is for work that ends; servers
+  go through `bin/preview` / pm2.
+
+Full contract: `docs/background-tasks.md` — read it before a non-trivial use.
 
 ## Throwaway servers (PR previews, demos): use `bin/preview`, never bare `pm2 start`
 
@@ -177,21 +216,24 @@ agent output; falls back to plain text if rejected), `--html` for
 Telegram-HTML, `--dry-run` to print the request instead of sending. Default
 is plain text — safest for arbitrary piped output.
 
-To say something **later**, schedule a detached job that outlives your turn
-(same trick safe-update-relay uses). Use an absolute path — resolve it while
-your turn is still alive, e.g. `N="$PWD/bin/notify"`:
+To say something **later**, start a background task that outlives your turn
+(`bin/bg`, above — named, so it can be listed and cancelled with
+`bin/bg stop <name>`). Use an absolute path to `bin/notify` — resolve it
+while your turn is still alive, e.g. `N="$PWD/bin/notify"`:
 
 ```bash
 # one-off in 2 minutes — survives your process exiting and pm2 restarts,
-# but NOT a host reboot; use cron for durable/recurring schedules:
-setsid nohup bash -c "sleep 120 && \"$N\" '👋 2 minutes are up'" >/dev/null 2>&1 &
+# but NOT a host reboot (the task is then reported as lost); use a job
+# (below) for durable/recurring schedules. --quiet: the reminder is the
+# message, no "finished" notice on top.
+bin/bg start remind-standup --quiet -- "sleep 120 && '$N' '👋 2 minutes are up'"
 ```
 
 For "check X later and tell me" — a real agent turn, not canned text — have
-the scheduled job run a fresh headless turn and pipe the result:
+the task run a fresh headless turn and pipe the result:
 
 ```bash
-setsid nohup bash -c "sleep 7200 && cd $PWD && claude -p 'Check the deploy status of foo; summarize in 3 lines.' --permission-mode bypassPermissions 2>&1 | \"$N\" --md" >/dev/null 2>&1 &
+bin/bg start check-foo-deploy --quiet -- "sleep 7200 && echo 'Check the deploy status of foo; summarize in 3 lines.' | claude -p --permission-mode bypassPermissions 2>&1 | '$N' --md"
 ```
 
 Prefer a fresh session with a self-contained prompt over `--resume`: resuming

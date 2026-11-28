@@ -1,0 +1,811 @@
+#!/usr/bin/env bash
+# bg start <name> [--cwd <dir>] [--chat <id>] [--thread <id>] [--quiet] -- <command…>
+# bg list [--json]
+# bg status <name>
+# bg logs <name> [-n <lines>] [--prev]
+# bg stop <name>
+# bg restart <name>
+# bg gc [--all] [--older-than <dur>]
+#
+# Run long work (builds, renders, uploads, timers) so that it outlives the
+# agent turn that started it AND can be checked, stopped and restarted safely
+# from a later turn. Every background task an agent starts goes through here
+# so that:
+#   - each task has a name and a record (data/bg/<name>/): command, log, and
+#     how it ended — `list` / `status` say what is running, what finished and
+#     what failed and why, instead of guessing from `ps`;
+#   - the task runs in its own process group under a small supervisor, and
+#     `stop` / `restart` signal that recorded group (plus any descendants that
+#     left it) — never a name pattern, so they cannot hit the caller's own
+#     run, and never half a task, so no orphaned wrapper carries on;
+#   - `stop` refuses to run from inside the task it would kill;
+#   - the supervisor reports the outcome to Telegram itself, with the exit
+#     status and the last log lines. A task you stopped reports nothing;
+#   - shell scripts on the command line are run from a frozen copy, so editing
+#     the script afterwards cannot corrupt the running task (bash reads a
+#     script as it goes). A script that looks up its own location ($0,
+#     BASH_SOURCE) has to run in place; `start`, `list` and `status` say so.
+#
+# Options for start:
+#   --cwd <dir>      working directory (default: current directory)
+#   --chat <id>      Telegram chat the outcome is reported to (default: the
+#                    linked private chat, same as bin/notify)
+#   --thread <id>    topic (message_thread_id) inside that chat — for a group
+#                    topic, pass the --chat/--thread from the message's
+#                    context line
+#   --quiet          no message on success (a failure is always reported)
+#   -- <command…>    what to run. Several words run as given, e.g.
+#                    -- bash render.sh --fast. For shell syntax (cd, &&, pipes,
+#                    VAR=x) pass ONE quoted string: -- 'cd app && bun run build'
+#
+# A name is reusable: `start` refuses while a task of that name is running
+# (use `restart`), and replaces the record of a finished one (its log is kept
+# as `logs <name> --prev`).
+#
+# States: running · succeeded · failed · stopped (by bin/bg stop) · lost (the
+# supervisor died without recording a result: host reboot, OOM kill, kill -9).
+#
+# Env: RELAY_DB / the repo's data/ dir locate the registry (data/bg/);
+# BG_STOP_GRACE (default 10) is how many seconds `stop` waits after SIGTERM
+# before SIGKILL; BG_KEEP (default 7d) is how long finished tasks are kept;
+# BG_NOTIFY overrides the notifier (default bin/notify).
+#
+# Exit codes: 0 ok · 1 usage/error, or the task failed at once · 2 refused
+# (name already running, or the stop would kill the caller).
+
+# NOTE: this file is only ever executed through `main "$@"; exit` on its last
+# line, so bash has parsed all of it before running any of it. A supervisor
+# lives as long as its task; this keeps it safe from an edit or `git pull`
+# of bin/bg underneath it.
+
+set -uo pipefail
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA_DIR="$(dirname "${RELAY_DB:-$REPO_DIR/data/app.db}")"
+BG_DIR="$DATA_DIR/bg"
+NOTIFY="${BG_NOTIFY:-$REPO_DIR/bin/notify}"
+STOP_GRACE="${BG_STOP_GRACE:-10}"
+KEEP="${BG_KEEP:-7d}"
+LOCK=""
+
+# The header comment, up to its first blank line.
+usage() { awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$SELF"; }
+die() { echo "bg: $*" >&2; exit 1; }
+refuse() { echo "bg: REFUSED: $*" >&2; exit 2; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required (bin/install installs it)"; }
+
+# ── helpers ───────────────────────────────────────────────────────────
+
+# "90m" / "12h" / "3d" / "3600" → seconds
+dur_to_sec() {
+  local d="$1" n unit
+  n="${d%[smhd]}"; unit="${d#"$n"}"
+  [[ "$n" =~ ^[0-9]+$ ]] || { echo "bg: bad duration: $d (use e.g. 90m, 12h, 3d)" >&2; return 1; }
+  case "$unit" in
+    ""|s) echo "$n" ;; m) echo $((n * 60)) ;; h) echo $((n * 3600)) ;; d) echo $((n * 86400)) ;;
+  esac
+}
+
+# seconds → "4m 12s" style
+fmt_dur() {
+  local s="$1"
+  if [ "$s" -ge 86400 ]; then echo "$((s / 86400))d $(((s % 86400) / 3600))h"
+  elif [ "$s" -ge 3600 ]; then echo "$((s / 3600))h $(((s % 3600) / 60))m"
+  elif [ "$s" -ge 60 ]; then echo "$((s / 60))m $((s % 60))s"
+  else echo "${s}s"; fi
+}
+
+# Lowercase `[a-z0-9-]` slug: it is a directory name and appears in messages.
+normalize_name() {
+  local n
+  n="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
+  [ -n "$n" ] || { echo "bg: empty task name" >&2; return 1; }
+  printf '%s\n' "$n"
+}
+
+# A value that identifies one process, not just a PID number: its start time.
+# A recorded PID is only trusted (reported as running, or signalled) while
+# this still matches, so a recycled PID is never mistaken for the task.
+# Linux: starttime from /proc (exact; `ps -o lstart` there can drift by a
+# second between calls). Elsewhere: `ps -o lstart`. Prints nothing if gone.
+proc_start_id() {
+  local pid="$1" out=""
+  [ -n "$pid" ] || return 1
+  if [ -r "/proc/$pid/stat" ]; then
+    # Field 22. comm (field 2) may contain spaces and parens, so cut after
+    # the LAST ") " first; starttime is then the 20th field.
+    out="$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{ print $20 }')"
+  else
+    out="$(LC_ALL=C TZ=UTC ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]]*$//')"
+  fi
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+
+meta() { jq -r "$2" "$1/meta.json" 2>/dev/null; }          # dir filter
+result_field() { jq -r "$2" "$1/result.json" 2>/dev/null; } # dir filter
+
+# Prints the supervisor's PID when it is alive and is the process we started.
+task_pid() {
+  local dir="$1" pid="" sid=""
+  [ -s "$dir/pid" ] || return 1
+  read -r pid sid < "$dir/pid" || true
+  [ -n "$pid" ] && [ -n "$sid" ] || return 1
+  [ "$(proc_start_id "$pid")" = "$sid" ] || return 1
+  printf '%s\n' "$pid"
+}
+
+# Record how a task ended. First writer wins (the supervisor, `stop` and the
+# lost-task reaper can race), and readers never see a partial file.
+# Returns 1 when a result was already there.
+write_result() { # dir state exit_code signal note
+  local dir="$1" tmp="$1/result.json.$$"
+  jq -n --arg state "$2" --arg code "$3" --arg sig "$4" --arg note "$5" --argjson now "$(date +%s)" \
+    '{state: $state,
+      exit_code: (if $code == "" then null else ($code | tonumber) end),
+      signal: (if $sig == "" then null else $sig end),
+      note: (if $note == "" then null else $note end),
+      ended_at: $now}' > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  if ln "$tmp" "$dir/result.json" 2>/dev/null; then rm -f "$tmp"; return 0; fi
+  rm -f "$tmp"; return 1
+}
+
+# The last lines of a task's log, cleaned up for a code block in the notice:
+# progress bars (\r) become lines, colour codes go, long lines are cut.
+log_excerpt() { # dir max_lines [file]
+  local f="$1/${3:-log}" ex
+  [ -s "$f" ] || return 0
+  ex="$(tail -c 8000 "$f" | LC_ALL=C tr '\r' '\n' | LC_ALL=C sed $'s/\x1b\\[[0-9;?]*[A-Za-z]//g' \
+        | LC_ALL=C grep -v '^[[:space:]]*$' | tail -n "$2" | LC_ALL=C cut -c1-200 | LC_ALL=C sed 's/```/'"'''"'/g')"
+  # Keep the whole notice inside one message even on bin/notify's plain-text
+  # fallback (3500-char chunks, which would split the code block).
+  if [ "${#ex}" -gt 1200 ]; then ex="$(printf '%s\n' "$ex" | tail -c 1200 | sed 1d)"; fi
+  printf '%s' "$ex"
+}
+
+# Where a task reports, in words.
+describe_target() { # chat thread
+  if [ -z "$1" ] && [ -z "$2" ]; then echo "the linked private chat"; return; fi
+  local t="the linked chat"; [ -z "$1" ] || t="chat $1"
+  [ -z "$2" ] || t="$t, topic $2"
+  echo "$t"
+}
+
+task_command() { # dir → the command line as the user wrote it, one line
+  jq -r 'if .mode == "shell" then .argv[0] else (.argv | join(" ")) end' "$1/meta.json" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//'
+}
+
+# Deliver a notice to the task's chat/topic (the linked private chat when
+# none was given), as a rich message. A failed delivery is remembered so
+# `list` and the relay can surface it — an outcome nobody was told about is
+# exactly what must not go unnoticed.
+send_notice() { # dir text
+  local dir="$1" chat thread rc
+  local -a to; to=(--md)
+  chat="$(meta "$dir" '.chat // ""')"; thread="$(meta "$dir" '.thread // ""')"
+  [ -z "$chat" ] || to+=(--chat "$chat")
+  [ -z "$thread" ] || to+=(--thread "$thread")
+  printf '%s' "$2" | "$NOTIFY" "${to[@]}" >> "$dir/supervisor.log" 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "notify exited $rc — outcome NOT delivered to Telegram" >> "$dir/supervisor.log"
+    : > "$dir/notify-failed"
+  fi
+  return "$rc"
+}
+
+outcome_notice() { # dir name state exit_code signal duration_sec
+  local dir="$1" name="$2" state="$3" code="$4" sig="$5" dur ex cmd head why=""
+  dur="$(fmt_dur "$6")"
+  cmd="$(task_command "$dir" | LC_ALL=C cut -c1-150 | tr -d '`')"
+  case "$state" in
+    succeeded) head="✅ **Background task \`$name\` finished** in $dur." ;;
+    failed)
+      why="exit code $code"
+      case "$sig" in
+        "") ;;
+        KILL) why="$why (SIG$sig: killed outright — often the kernel's out-of-memory killer, or a \`kill -9\`)" ;;
+        *)    why="$why (SIG$sig: something killed the command — this was not \`bin/bg stop\`)" ;;
+      esac
+      head="❌ **Background task \`$name\` failed** after $dur — $why." ;;
+    lost)
+      head="⚠️ **Background task \`$name\` died without finishing** — its supervisor process is gone (host reboot, out-of-memory kill, or \`kill -9\`), so no exit status was recorded. It started $dur ago." ;;
+  esac
+  ex="$(log_excerpt "$dir" 12)"
+  printf '%s\n' "$head"
+  [ "$state" = succeeded ] || printf 'Command: `%s`\n' "$cmd"
+  if [ -n "$ex" ]; then printf 'Last output:\n```\n%s\n```\n' "$ex"
+  elif [ "$state" != succeeded ]; then printf 'It produced no output.\n'; fi
+  [ "$state" = succeeded ] || printf 'Full log: `bin/bg logs %s`\n' "$name"
+}
+
+# No result and no live supervisor: the task died without telling anyone.
+# Record it (once) and report it.
+reap_lost() {
+  local dir="$1" name started
+  if [ -e "$dir/stop" ]; then write_result "$dir" stopped "" "" "" || true; return 0; fi
+  # Whatever the supervisor was running may have outlived it (not after a
+  # reboot). Name the survivors rather than guess at killing them: with the
+  # supervisor gone there is no longer a start time to prove whose they are.
+  local pid="" rest="" left="" note="supervisor process disappeared without recording a result"
+  read -r pid rest < "$dir/pid" 2>/dev/null || true
+  if [ -n "$pid" ]; then
+    left="$(ps -A -o pid=,pgid= 2>/dev/null | awk -v g="$pid" '$2 == g { printf "%s ", $1 }')"
+    [ -z "$left" ] || note="$note; processes from its group may still be running (pids: ${left% }) — check them with ps before killing any"
+  fi
+  write_result "$dir" lost "" "" "$note" || return 0
+  name="$(meta "$dir" .name)"; started="$(meta "$dir" .started_at)"
+  send_notice "$dir" "$(outcome_notice "$dir" "$name" lost "" "" "$(( $(date +%s) - ${started:-0} ))")" || true
+}
+
+# running | stopping | starting | succeeded | failed | stopped | lost
+task_state() {
+  local dir="$1" started
+  if [ -s "$dir/result.json" ]; then result_field "$dir" .state; return 0; fi
+  if task_pid "$dir" >/dev/null; then
+    if [ -e "$dir/stop" ]; then echo stopping; else echo running; fi
+    return 0
+  fi
+  if [ ! -s "$dir/pid" ]; then
+    # `start` wrote the record but the supervisor has not checked in yet.
+    started="$(meta "$dir" .started_at)"
+    if [ -n "$started" ] && [ $(( $(date +%s) - started )) -lt 15 ]; then echo starting; return 0; fi
+  fi
+  # The supervisor may have finished between the two checks above.
+  if [ ! -s "$dir/result.json" ]; then reap_lost "$dir"; fi
+  result_field "$dir" .state
+}
+
+# Serialise start/stop/restart of one name across concurrent bin/bg calls.
+# The lock is a symlink whose target is "<holder pid> <unix time>": creating
+# one is atomic, fails if it exists, and carries its owner from the first
+# instant (a lock directory with a timestamp file inside has a moment where
+# it looks ownerless, and waiters then steal a live lock).
+lock_task() {
+  local i=0 held hpid hts
+  LOCK="$BG_DIR/.lock-$1"
+  while ! ln -s "$$ $(date +%s)" "$LOCK" 2>/dev/null; do
+    held="$(readlink "$LOCK" 2>/dev/null || true)"
+    hpid="${held%% *}"; hts="${held##* }"
+    if [[ "$hpid" =~ ^[0-9]+$ ]] && [[ "$hts" =~ ^[0-9]+$ ]]; then
+      # Stale: the holder is gone (killed mid-call), or has held it far longer
+      # than any stop + start takes. Only remove the lock we just looked at.
+      if ! ps -p "$hpid" >/dev/null 2>&1 || [ $(( $(date +%s) - hts )) -gt 120 ]; then
+        [ "$(readlink "$LOCK" 2>/dev/null || true)" = "$held" ] && rm -f "$LOCK"
+        continue
+      fi
+    fi
+    i=$((i + 1))
+    if [ "$i" -gt 300 ]; then LOCK=""; die "another bin/bg call is working on '$1' — try again in a moment"; fi
+    sleep 0.1
+  done
+  trap '[ -n "$LOCK" ] && rm -f "$LOCK" 2>/dev/null' EXIT
+}
+
+# ── script freezing ───────────────────────────────────────────────────
+
+is_shell_script() {
+  local f="$1" first
+  [ -f "$f" ] && [ -r "$f" ] || return 1
+  first="$(head -c 160 "$f" 2>/dev/null | LC_ALL=C tr -d '\000' | head -n 1)"
+  case "$first" in
+    '#!'*)
+      [[ "$first" =~ ^#!.*[/[:space:]](ba|z|da|k|a)?sh([[:space:]]|$) ]] && return 0
+      return 1 ;;
+  esac
+  case "$f" in *.sh|*.bash|*.zsh|*.ksh) return 0 ;; esac
+  return 1
+}
+
+# A script that asks where it lives cannot be run from a copy elsewhere: its
+# sibling lookups would silently resolve against the copy's directory.
+is_self_locating() { LC_ALL=C grep -Eq '\$0|\$\{0|BASH_SOURCE|ZSH_SCRIPT|\$\{\(%\)' "$1" 2>/dev/null; }
+
+# The relay's own bin/ helpers (notify, bookmark, bg itself…) are short calls a
+# task makes, not the script the task *is*; flagging them would be noise.
+is_relay_tool() { case "$1" in "$REPO_DIR"/bin/*) return 0 ;; esac; return 1; }
+
+abs_path() { # path cwd → absolute path (the file must exist)
+  local p="$1"
+  case "$p" in /*) ;; *) p="$2/$p" ;; esac
+  [ -e "$p" ] || return 1
+  printf '%s/%s\n' "$(cd "$(dirname "$p")" && pwd)" "$(basename "$p")"
+}
+
+# ── process tree ──────────────────────────────────────────────────────
+
+ps_snapshot() { ps -A -o pid=,ppid=,pgid=,stat= 2>/dev/null; }
+
+# From a ps snapshot on stdin: the live (non-zombie) processes of a task, as
+# "pid:pgid" pairs.
+#
+# first=1 — the snapshot taken right after the supervisor's identity was
+# verified: the supervisor, its process group, and all their descendants.
+#
+# first=0 — a later snapshot while stopping. PIDs can be recycled once their
+# process is gone, so nothing is taken on its number alone: a process counts
+# only if it is one we saw before with the SAME process group (a stranger
+# that inherited the PID is in some other group), or belongs to the task's
+# group while a verified member of it is still alive (the kernel does not
+# reuse a group id that still has members), or descends from one of those.
+task_pids() { # supervisor_pid first known_pairs
+  awk -v root="$1" -v first="$2" -v known="$3" '
+    { pp[$1] = $2; pg[$1] = $3; st[$1] = $4 }
+    END {
+      grp = 0
+      if (first == 1) {
+        if (root in pp) m[root] = 1
+        grp = 1
+      } else {
+        n = split(known, k, " ")
+        for (i = 1; i <= n; i++) {
+          split(k[i], a, ":")
+          if ((a[1] in pp) && pg[a[1]] == a[2]) { m[a[1]] = 1; if (a[2] == root) grp = 1 }
+        }
+      }
+      if (grp) for (p in pp) if (pg[p] == root) m[p] = 1
+      do {
+        changed = 0
+        for (p in pp) if (!(p in m) && (pp[p] in m)) { m[p] = 1; changed = 1 }
+      } while (changed)
+      for (p in m) if (st[p] !~ /^Z/) print p ":" pg[p]
+    }'
+}
+
+# Send a signal to every process in a "pid:pgid" list — the task's group as a
+# whole when one of them is still in it (so a member forked a moment ago is
+# included), and each process individually.
+signal_task() { # signal supervisor_pid pairs
+  local sig="$1" root="$2" pair
+  case " $3 " in *":$root "*) kill "-$sig" -- "-$root" 2>/dev/null || true ;; esac
+  for pair in $3; do kill "-$sig" "${pair%%:*}" 2>/dev/null || true; done
+}
+
+# Stop everything a running task owns. Dies (exit 2) rather than signal the
+# caller's own process chain. Returns 1 if the task was not running.
+STOPPED_COUNT=0
+stop_task() { # dir name
+  local dir="$1" name="$2" pid snap targets a live deadline killed=0 hard
+  pid="$(task_pid "$dir")" || return 1
+
+  snap="$(ps_snapshot)"
+  targets="$(task_pids "$pid" 1 "" <<<"$snap" | tr '\n' ' ')"
+
+  # Self-kill guard: walk from this process up to init. If any of them is
+  # part of the task, the caller is running inside it (e.g. an agent turn
+  # the task itself launched) and stopping it would kill the caller mid-reply.
+  a="$$"
+  while [ -n "$a" ] && [ "$a" -gt 1 ] 2>/dev/null; do
+    case " $targets" in
+      *" $a:"*)
+        refuse "this command is running inside task '$name' (pid $a belongs to it), so stopping or restarting it from here would kill the process that is asking. Do it from outside the task, or let the task finish." ;;
+    esac
+    a="$(awk -v p="$a" '$1 == p { print $2; exit }' <<<"$snap")"
+  done
+
+  : > "$dir/stop"   # tells the supervisor this is a stop, not a failure
+  STOPPED_COUNT="$(wc -w <<<"$targets" | tr -d ' ')"
+  signal_task TERM "$pid" "$targets"
+
+  deadline=$(( $(date +%s) + STOP_GRACE )); hard=$(( deadline + 5 ))
+  while :; do
+    live="$(ps_snapshot | task_pids "$pid" 0 "$targets" | tr '\n' ' ')"
+    [ -n "${live// /}" ] || break
+    targets="$live"
+    if [ "$(date +%s)" -ge "$hard" ]; then
+      die "could not stop '$name': still alive after SIGKILL (pid:pgid): $live"
+    elif [ "$(date +%s)" -ge "$deadline" ] && [ "$killed" = 0 ]; then
+      signal_task KILL "$pid" "$live"
+      killed=1
+    fi
+    sleep 0.1
+  done
+
+  # The supervisor records "stopped" itself when SIGTERM was enough; after a
+  # SIGKILL nobody did.
+  [ -s "$dir/result.json" ] || write_result "$dir" stopped "" "" "" || true
+  return 0
+}
+
+# ── supervisor (internal: bg __supervise <dir> -- <argv…>) ────────────
+
+SUP_CHILD=""; SUP_SIG=0
+cmd_supervise() {
+  local dir="$1"; shift
+  [ "${1:-}" = "--" ] && shift
+  trap '' HUP
+
+  # The whole design rests on "signal the group" being safe, so insist on
+  # actually being the leader of a group of our own before running anything.
+  local pgid
+  pgid="$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')"
+  if [ "$pgid" != "$$" ]; then
+    echo "supervisor $$ is not a process-group leader (pgid ${pgid:-?}); refusing to run" >> "$dir/supervisor.log"
+    write_result "$dir" failed "" "" "could not put the task in its own process group; nothing was run" || true
+    exit 70
+  fi
+
+  printf '%s %s\n' "$$" "$(proc_start_id $$)" > "$dir/pid.tmp" && mv "$dir/pid.tmp" "$dir/pid"
+
+  local name cwd quiet started rc=0 w state sig=""
+  name="$(meta "$dir" .name)"; cwd="$(meta "$dir" .cwd)"; quiet="$(meta "$dir" .quiet)"
+  started="$(date +%s)"
+
+  trap 'SUP_SIG=1; [ -n "$SUP_CHILD" ] && kill -TERM "$SUP_CHILD" 2>/dev/null' TERM INT
+
+  if cd "$cwd" 2>/dev/null; then
+    # `exec` so only a real program can run here — never a shell builtin or
+    # one of this script's own functions.
+    exec "$@" >> "$dir/log" 2>&1 < /dev/null &
+    SUP_CHILD=$!
+    # `wait` returns early (>128) when a trapped signal arrives; keep waiting
+    # until the command itself is gone so the recorded status is its own.
+    while :; do
+      SUP_SIG=0
+      wait "$SUP_CHILD"; w=$?
+      if [ "$SUP_SIG" = 1 ] && kill -0 "$SUP_CHILD" 2>/dev/null; then continue; fi
+      rc=$w; break
+    done
+  else
+    echo "bg: working directory does not exist: $cwd" >> "$dir/log"
+    rc=1
+  fi
+
+  trap '' TERM INT   # finishing up: get the result written
+  if [ -e "$dir/stop" ]; then state=stopped
+  elif [ "$rc" -eq 0 ]; then state=succeeded
+  else state=failed; fi
+  if [ "$rc" -gt 128 ]; then sig="$(kill -l $((rc - 128)) 2>/dev/null || true)"; fi
+
+  write_result "$dir" "$state" "$rc" "$sig" "" || exit 0
+  case "$state" in
+    stopped) ;;                                   # the agent did this on purpose
+    succeeded) [ "$quiet" = true ] || send_notice "$dir" "$(outcome_notice "$dir" "$name" succeeded "$rc" "" $(( $(date +%s) - started )))" ;;
+    failed) send_notice "$dir" "$(outcome_notice "$dir" "$name" failed "$rc" "$sig" $(( $(date +%s) - started )))" ;;
+  esac
+  exit 0
+}
+
+# ── commands ──────────────────────────────────────────────────────────
+
+json_append() { jq -c --arg v "$2" '. + [$v]' <<<"$1"; }
+
+# Launch a task. Caller holds the name's lock and has checked it is not running.
+start_task() { # name cwd chat thread quiet(true|false) -- words…
+  local name="$1" cwd="$2" chat="$3" thread="$4" quiet="$5"; shift 6
+  local dir="$BG_DIR/$name" mode=argv i w p snapdir tokens tok
+  local argv_json='[]' scripts_json='[]'
+  local -a words run frozen inplace
+  words=("$@"); run=(); frozen=(); inplace=()
+
+  # One word that is not a program is a shell command line. Several words
+  # must start with a real program: `-- cd app && build` never reaches us
+  # whole (the caller's shell splits it at &&), and a builtin like cd would
+  # do nothing useful here.
+  local is_prog=1
+  ( cd "$cwd" && type -P "${words[0]}" >/dev/null 2>&1 ) || is_prog=0
+  case "${words[0]}" in cd|export|source|.|set|unset|eval|exec|alias|ulimit|umask|trap|wait) is_prog=0 ;; esac
+  if [ "${#words[@]}" -eq 1 ] && [ "$is_prog" = 0 ]; then
+    mode=shell
+  elif [ "$is_prog" = 0 ]; then
+    die "'${words[0]}' is not a program that can be run from $cwd.
+  For shell syntax (cd, &&, pipes, VAR=x) pass the whole command line as ONE quoted string:
+    bin/bg start $name -- 'cd app && bun run build'
+  For a script without the executable bit, name its interpreter, e.g.  -- bash render.sh"
+  fi
+
+  # Replace the record of a finished task of this name; keep its log one round.
+  if [ -d "$dir" ]; then
+    [ -f "$dir/log" ] && mv "$dir/log" "$BG_DIR/.prev-$name.$$" 2>/dev/null
+    rm -rf "$dir"
+  fi
+  mkdir -p "$dir/snap" || die "cannot create $dir"
+  [ -f "$BG_DIR/.prev-$name.$$" ] && mv "$BG_DIR/.prev-$name.$$" "$dir/log.prev"
+
+  if [ "$mode" = argv ]; then
+    i=0
+    for w in "${words[@]}"; do
+      argv_json="$(json_append "$argv_json" "$w")"
+      if p="$(abs_path "$w" "$cwd")" && is_shell_script "$p"; then
+        if is_relay_tool "$p"; then
+          :
+        elif is_self_locating "$p"; then
+          inplace+=("$p")
+          scripts_json="$(jq -c --arg p "$p" '. + [{path: $p, snapshot: null}]' <<<"$scripts_json")"
+        else
+          snapdir="$dir/snap/$i"; mkdir -p "$snapdir"
+          cp -p "$p" "$snapdir/" || die "cannot copy $p"
+          w="$snapdir/$(basename "$p")"
+          frozen+=("$p")
+          scripts_json="$(jq -c --arg p "$p" --arg s "$w" '. + [{path: $p, snapshot: $s}]' <<<"$scripts_json")"
+        fi
+      fi
+      run+=("$w"); i=$((i + 1))
+    done
+  else
+    argv_json="$(json_append "$argv_json" "${words[0]}")"
+    run=("$BASH" -c "${words[0]}")
+    # Scripts named inside a command line cannot be swapped for a copy, but
+    # they are recorded so `list`/`status` can say they are in use.
+    tokens="$(printf '%s' "${words[0]}" | tr ' \t;&|()<>"'"'"'=' '\n\n\n\n\n\n\n\n\n\n\n\n' | sort -u)"
+    while IFS= read -r tok; do
+      [ -n "$tok" ] || continue
+      if p="$(abs_path "$tok" "$cwd")" && is_shell_script "$p" && ! is_relay_tool "$p"; then
+        inplace+=("$p")
+        scripts_json="$(jq -c --arg p "$p" '. + [{path: $p, snapshot: null}]' <<<"$scripts_json")"
+      fi
+    done <<<"$tokens"
+  fi
+
+  jq -n --arg name "$name" --arg cwd "$cwd" --arg chat "$chat" --arg thread "$thread" --arg mode "$mode" \
+        --argjson quiet "$quiet" --argjson argv "$argv_json" --argjson scripts "$scripts_json" \
+        --argjson now "$(date +%s)" \
+    '{name: $name, mode: $mode, argv: $argv, cwd: $cwd,
+      chat: (if $chat == "" then null else $chat end),
+      thread: (if $thread == "" then null else $thread end),
+      quiet: $quiet, started_at: $now, scripts: $scripts}' > "$dir/meta.json" \
+    || die "cannot write $dir/meta.json"
+  : > "$dir/log"
+
+  # Job control gives the background child a process group of its own (its
+  # PID). It keeps running when this script — and the agent turn behind it —
+  # exits, and that group is what `stop` signals later.
+  set -m
+  ( exec "$BASH" "$SELF" __supervise "$dir" -- "${run[@]}" ) < /dev/null >> "$dir/supervisor.log" 2>&1 &
+  local spid=$!
+  set +m
+  disown "$spid" 2>/dev/null || true
+
+  i=0
+  while [ ! -s "$dir/pid" ] && [ ! -s "$dir/result.json" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+  if [ ! -s "$dir/pid" ] && [ ! -s "$dir/result.json" ]; then
+    die "the supervisor for '$name' did not start (see $dir/supervisor.log)"
+  fi
+  # Catch a command that dies at once (typo, missing file) while the caller
+  # is still here to read why.
+  i=0
+  while [ ! -s "$dir/result.json" ] && [ "$i" -lt 16 ]; do sleep 0.05; i=$((i + 1)); done
+
+  local where; where="$(describe_target "$chat" "$thread")"
+  if [ -s "$dir/result.json" ]; then
+    local st code note
+    st="$(result_field "$dir" .state)"; code="$(result_field "$dir" '.exit_code // ""')"; note="$(result_field "$dir" '.note // ""')"
+    if [ "$st" = succeeded ]; then
+      echo "task $name already finished (exit 0)."
+      log_excerpt "$dir" 12; echo
+      return 0
+    fi
+    echo "task $name FAILED immediately — ${note:-exit code $code}. Its output:" >&2
+    { log_excerpt "$dir" 20; echo; } >&2
+    echo "(this failure was also reported to $where)" >&2
+    exit 1
+  fi
+
+  echo "started $name (pid $(cut -d' ' -f1 "$dir/pid")) — running detached in $cwd"
+  if [ "$quiet" = true ]; then echo "reports to $where only if it fails (--quiet)"
+  else echo "reports to $where when it finishes or fails — no need to poll"; fi
+  if [ "${#frozen[@]}" -gt 0 ]; then
+    for p in "${frozen[@]}"; do echo "frozen copy of $p — editing it will not affect this run (restart to apply)"; done
+  fi
+  if [ "${#inplace[@]}" -gt 0 ]; then
+    for p in "${inplace[@]}"; do echo "IN PLACE: $p runs from the original file — do NOT edit it until this task ends (stop it first)"; done
+  fi
+  echo "check: bin/bg status $name   ·   log: bin/bg logs $name   ·   stop: bin/bg stop $name"
+}
+
+cmd_start() {
+  local name="" cwd="$PWD" chat="" thread="" quiet=false
+  local -a words; words=()
+  [ $# -gt 0 ] && [ "${1#-}" = "$1" ] && { name="$1"; shift; }
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --cwd) cwd="${2:?--cwd needs a dir}"; shift 2 ;;
+      --chat) chat="${2:?--chat needs a chat id}"; shift 2 ;;
+      --thread) thread="${2:?--thread needs a topic id}"; shift 2 ;;
+      --quiet) quiet=true; shift ;;
+      --) shift; words=("$@"); break ;;
+      -*) die "start: unknown option $1" ;;
+      *) if [ -z "$name" ]; then name="$1"; shift; else die "start: unexpected argument $1 (put the command after --)"; fi ;;
+    esac
+  done
+  [ -n "$name" ] || die "start needs a name:  bin/bg start <name> [opts] -- <command>"
+  [ "${#words[@]}" -gt 0 ] || die "start needs a command after --, e.g.  -- bun run build"
+  [ -d "$cwd" ] || die "cwd does not exist: $cwd"
+  [[ -z "$chat" || "$chat" =~ ^-?[0-9]+$ ]] || die "--chat takes a numeric Telegram chat id (group ids are negative), got: $chat"
+  [[ -z "$thread" || "$thread" =~ ^[0-9]+$ ]] || die "--thread takes a numeric topic id, got: $thread"
+  cwd="$(cd "$cwd" && pwd)"
+  name="$(normalize_name "$name")" || exit 1
+
+  gc_tasks "$(dur_to_sec "$KEEP" || echo 604800)" quiet
+  lock_task "$name"
+  if [ -s "$BG_DIR/$name/meta.json" ]; then
+    case "$(task_state "$BG_DIR/$name")" in
+      running|stopping|starting)
+        refuse "a task named '$name' is already running (bin/bg status $name). Use \`bin/bg restart $name\` to replace it, \`bin/bg stop $name\` to end it, or pick another name." ;;
+    esac
+  fi
+  start_task "$name" "$cwd" "$chat" "$thread" "$quiet" -- "${words[@]}"
+}
+
+require_task() { # raw name → sets TASK_NAME, TASK_DIR
+  TASK_NAME="$(normalize_name "${1:-}")" || exit 1
+  TASK_DIR="$BG_DIR/$TASK_NAME"
+  [ -s "$TASK_DIR/meta.json" ] || die "no task named '$TASK_NAME' (see: bin/bg list)"
+}
+
+cmd_stop() {
+  require_task "${1:-}"
+  lock_task "$TASK_NAME"
+  local st; st="$(task_state "$TASK_DIR")"
+  if stop_task "$TASK_DIR" "$TASK_NAME"; then
+    echo "stopped $TASK_NAME — $STOPPED_COUNT process(es) ended; no failure message is sent for a stop"
+  else
+    echo "$TASK_NAME is not running (state: $st) — nothing to stop"
+  fi
+}
+
+cmd_restart() {
+  require_task "${1:-}"
+  local cwd chat thread quiet
+  cwd="$(meta "$TASK_DIR" .cwd)"; quiet="$(meta "$TASK_DIR" .quiet)"
+  chat="$(meta "$TASK_DIR" '.chat // ""')"; thread="$(meta "$TASK_DIR" '.thread // ""')"
+  [ -d "$cwd" ] || die "the task's working directory is gone: $cwd"
+  eval "set -- $(jq -r '.argv | @sh' "$TASK_DIR/meta.json")"
+  [ $# -gt 0 ] || die "task '$TASK_NAME' has no recorded command"
+  lock_task "$TASK_NAME"
+  if stop_task "$TASK_DIR" "$TASK_NAME"; then
+    echo "stopped the running $TASK_NAME ($STOPPED_COUNT process(es))"
+  fi
+  start_task "$TASK_NAME" "$cwd" "$chat" "$thread" "$quiet" -- "$@"
+}
+
+# One task as a JSON object (also what the relay reads via `list --json`).
+task_json() {
+  local dir="$1" state pid res='null' nf=false changed='[]' p s
+  state="$(task_state "$dir")"
+  pid="$(task_pid "$dir" 2>/dev/null || true)"
+  [ -s "$dir/result.json" ] && res="$(cat "$dir/result.json")"
+  [ -e "$dir/notify-failed" ] && nf=true
+  # Frozen scripts whose original has been edited since the task started.
+  while IFS=$'\t' read -r p s; do
+    [ -n "$p" ] && [ -n "$s" ] || continue
+    cmp -s "$p" "$s" 2>/dev/null || changed="$(json_append "$changed" "$p")"
+  done < <(jq -r '.scripts[]? | select(.snapshot != null) | [.path, .snapshot] | @tsv' "$dir/meta.json" 2>/dev/null)
+  jq -c --arg state "$state" --arg pid "$pid" --argjson res "$res" --argjson nf "$nf" \
+        --argjson changed "$changed" --argjson now "$(date +%s)" --arg log "$dir/log" \
+    '{name, state: $state,
+      pid: (if $pid == "" then null else ($pid | tonumber) end),
+      command: (if .mode == "shell" then .argv[0] else (.argv | join(" ")) end),
+      cwd, chat, thread, quiet, started_at,
+      ended_at: ($res.ended_at? // null),
+      seconds: ((($res.ended_at? // null) // $now) - .started_at),
+      exit_code: ($res.exit_code? // null), signal: ($res.signal? // null), note: ($res.note? // null),
+      notify_failed: $nf,
+      in_place: [.scripts[]? | select(.snapshot == null) | .path],
+      frozen: [.scripts[]? | select(.snapshot != null) | .path],
+      changed: $changed, log: $log}' "$dir/meta.json" 2>/dev/null
+}
+
+all_tasks_json() {
+  local d
+  {
+    for d in "$BG_DIR"/*/; do
+      [ -s "${d}meta.json" ] || continue
+      task_json "${d%/}"
+    done
+  } | jq -s -c 'sort_by([(if .state == "running" or .state == "stopping" or .state == "starting" then 0 else 1 end), -(.ended_at // .started_at)])'
+}
+
+DESCRIBE_JQ='
+  def dur: if . >= 86400 then "\(. / 86400 | floor)d \(. % 86400 / 3600 | floor)h"
+           elif . >= 3600 then "\(. / 3600 | floor)h \(. % 3600 / 60 | floor)m"
+           elif . >= 60 then "\(. / 60 | floor)m \(. % 60)s" else "\(.)s" end;
+  def outcome:
+    if .state == "running" then "running for \(.seconds | dur)"
+    elif .state == "stopping" then "stopping"
+    elif .state == "starting" then "starting"
+    elif .state == "succeeded" then "succeeded in \(.seconds | dur), \($now - .ended_at | dur) ago"
+    elif .state == "failed" then
+      "FAILED " + (if .exit_code != null then "exit \(.exit_code)" + (if .signal then " (SIG\(.signal))" else "" end) else (.note // "") end)
+      + " after \(.seconds | dur), \($now - .ended_at | dur) ago"
+    elif .state == "stopped" then "stopped by bin/bg \($now - .ended_at | dur) ago"
+    else "LOST — died without a result (reboot / OOM / kill -9), noticed \($now - .ended_at | dur) ago" end;
+'
+
+cmd_list() {
+  local json; json="$(all_tasks_json)"
+  if [ "${1:-}" = "--json" ]; then printf '%s\n' "${json:-[]}"; return 0; fi
+  if [ "$(jq 'length' <<<"${json:-[]}")" -eq 0 ]; then echo "no background tasks"; return 0; fi
+  jq -r --argjson now "$(date +%s)" "$DESCRIBE_JQ"'
+    .[] |
+    "  \(.name)  —  \(outcome)" + (if .notify_failed then "  [outcome was NOT delivered to Telegram]" else "" end),
+    "      \(.command | gsub("\n"; " ") | .[0:110])",
+    (.in_place[] | "      runs in place (do not edit while running): \(.)"),
+    (.changed[] | "      edited since start (this run uses the copy it started with): \(.)")' <<<"$json"
+}
+
+cmd_status() {
+  require_task "${1:-}"
+  local json; json="$(task_json "$TASK_DIR")"
+  jq -r --argjson now "$(date +%s)" "$DESCRIBE_JQ"'
+    "\(.name): \(outcome)",
+    "  command:  \(.command | gsub("\n"; " "))",
+    "  cwd:      \(.cwd)",
+    "  reports:  \(if .chat or .thread then ((if .chat then "chat \(.chat)" else "the linked chat" end) + (if .thread then ", topic \(.thread)" else "" end)) else "the linked private chat" end)\(if .quiet then " (failures only)" else "" end)\(if .notify_failed then " — the outcome was NOT delivered (bin/notify failed)" else "" end)",
+    (if .pid then "  pid:      \(.pid) (process group \(.pid))" else empty end),
+    (.note | select(. != null) | "  note:     \(.)"),
+    (.frozen[] | "  frozen:   \(.)"),
+    (.in_place[] | "  in place: \(.) — do not edit while running"),
+    (.name as $n | .changed[] | "  CHANGED:  \(.) was edited after this task started; this run uses the copy it started with (bin/bg restart \($n) to apply)"),
+    "  log:      \(.log)"' <<<"$json"
+  local ex; ex="$(log_excerpt "$TASK_DIR" 15)"
+  if [ -n "$ex" ]; then printf -- '--- last output ---\n%s\n' "$ex"; else echo "--- no output yet ---"; fi
+}
+
+cmd_logs() {
+  local raw="" n=50 file=log
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n) n="${2:?-n needs a number}"; shift 2 ;;
+      --prev) file=log.prev; shift ;;
+      -*) die "logs: unknown option $1" ;;
+      *) raw="$1"; shift ;;
+    esac
+  done
+  [[ "$n" =~ ^[0-9]+$ ]] || die "-n takes a number"
+  require_task "$raw"
+  [ -f "$TASK_DIR/$file" ] || die "no $file for '$TASK_NAME'"
+  LC_ALL=C tr '\r' '\n' < "$TASK_DIR/$file" | LC_ALL=C sed $'s/\x1b\\[[0-9;?]*[A-Za-z]//g' | tail -n "$n"
+}
+
+# Forget finished tasks older than `max_age` seconds (0 = every finished one).
+gc_tasks() { # max_age_sec [quiet]
+  local max="$1" quiet="${2:-}" d name st ended now removed=0
+  now="$(date +%s)"
+  for d in "$BG_DIR"/*/; do
+    [ -s "${d}meta.json" ] || continue
+    d="${d%/}"; name="$(basename "$d")"
+    st="$(task_state "$d")"
+    case "$st" in running|stopping|starting) continue ;; esac
+    ended="$(result_field "$d" '.ended_at // 0')"
+    [ $(( now - ${ended:-0} )) -ge "$max" ] || continue
+    rm -rf "$d"; removed=$((removed + 1))
+    [ -n "$quiet" ] || echo "removed $name ($st)"
+  done
+  [ -n "$quiet" ] || echo "gc: removed $removed finished task(s)"
+}
+
+cmd_gc() {
+  local max; max="$(dur_to_sec "$KEEP")" || exit 1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) max=0; shift ;;
+      --older-than) max="$(dur_to_sec "${2:?--older-than needs a duration}")" || exit 1; shift 2 ;;
+      *) die "gc: unknown option $1" ;;
+    esac
+  done
+  gc_tasks "$max"
+}
+
+main() {
+  case "${1:-}" in
+    -h|--help|help) usage; exit 0 ;;
+    "") usage; exit 1 ;;
+  esac
+  need jq
+  mkdir -p "$BG_DIR" || die "cannot create $BG_DIR"
+  case "$1" in
+    start)   shift; cmd_start "$@" ;;
+    stop)    shift; cmd_stop "$@" ;;
+    restart) shift; cmd_restart "$@" ;;
+    list|ls) shift; cmd_list "$@" ;;
+    status)  shift; cmd_status "$@" ;;
+    logs|log) shift; cmd_logs "$@" ;;
+    gc)      shift; cmd_gc "$@" ;;
+    __supervise) shift; cmd_supervise "$@" ;;
+    *) die "unknown command: $1 (start | list | status | logs | stop | restart | gc)" ;;
+  esac
+}
+
+main "$@"; exit $?

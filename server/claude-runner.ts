@@ -40,6 +40,26 @@ export function bashTimeoutEnv(): Record<string, string> {
   };
 }
 
+/**
+ * Arguments for one headless turn. The prompt is deliberately NOT among them:
+ * it is written to the CLI's stdin instead.
+ *
+ * A process's arguments are its command line, and the command line is what
+ * `pkill -f <pattern>` / `pgrep -f` match against. With the prompt in argv,
+ * every word of the user's message (and of the notes the relay prepends,
+ * which name background tasks) was part of the `claude` process's command
+ * line — so an agent running `pkill -f render` to stop a render it was asked
+ * about matched, and killed, the very run it was executing in. Keeping the
+ * prompt out of argv removes that match for every agent, whatever it types.
+ * (It also lifts the kernel's argument-size limit off long prompts, and a
+ * prompt beginning with "-" can no longer be read as a flag.)
+ */
+export function claudeArgs(sessionId: string | null): string[] {
+  const args = ['-p', '--permission-mode', 'bypassPermissions', '--output-format', 'json'];
+  if (sessionId) args.push('--resume', sessionId);
+  return args;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -54,19 +74,13 @@ export async function runClaudeHeadless(
     return { ok: false, error: 'Stopped before starting.', aborted: true };
   }
 
-  const args = [
-    '-p',
-    prompt,
-    '--permission-mode',
-    'bypassPermissions',
-    '--output-format',
-    'json',
-  ];
-  if (sessionId) args.push('--resume', sessionId);
+  const args = claudeArgs(sessionId);
 
   let proc;
   try {
     proc = Bun.spawn(['claude', ...args], {
+      // The prompt goes in on stdin, never as an argument — see claudeArgs.
+      stdin: new Blob([prompt]),
       stdout: 'pipe',
       stderr: 'pipe',
       // Inject the saved API key when configured for API-key auth; otherwise

@@ -94,7 +94,7 @@ export function formatInterruptedRunNote(run: { startedAt: number; lastTool: str
     `(Relay note: your previous turn in this conversation was still running after ${elapsed}${doing}. ` +
     'The relay killed it because the user sent this message, so it never finished and never replied — ' +
     'the user has had no answer since their last message. Answer them now, in this reply, with what you ' +
-    'know so far. Do not restart long work in the foreground; if it must continue, run it detached and ' +
+    'know so far. Do not restart long work in the foreground; if it must continue, start it with bin/bg and ' +
     'say so.)'
   );
 }

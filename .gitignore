@@ -6,6 +6,7 @@ data/*.db-wal
 data/*.db-shm
 data/incoming/
 data/jobs/
+data/bg/
 .DS_Store
 *.log
 docs/contentideas-integration*

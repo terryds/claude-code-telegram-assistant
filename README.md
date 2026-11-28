@@ -10,6 +10,7 @@ A tiny relay that forwards Telegram messages to [Claude Code](https://docs.claud
 - **Capabilities page** — read-only inventory of what the host's Claude Code can reach: MCP servers with live health, skills (project, personal, plugin), and installed plugins
 - **Memories page** — what Claude Code remembers on the host: its auto-saved memories for the relay's project, the instruction files (CLAUDE.md / AGENTS.md / rules) it reads every run, and memory folders of other projects
 - **Group topics** — link any number of group forum topics (or whole groups) from the dashboard; the bot answers there in addition to your private chat, each with its own conversation
+- **Background tasks** — long work (builds, renders, uploads) runs through `bin/bg`: it outlives the turn that started it, reports its own outcome to the chat, and can be listed, stopped and restarted safely from a later turn (see [docs/background-tasks.md](docs/background-tasks.md))
 - **Scheduled jobs** — ask the agent to "watch X" and it writes a watcher script and registers it on a cron schedule; the relay runs it and messages you only when there's something to report (no billed agent turn per check — see `/jobs`, the dashboard card, and [docs/scheduled-jobs.md](docs/scheduled-jobs.md))
 
 > Codex support was removed. The engine layer is still pluggable (`server/engine.ts` / `server/engines.ts`); the last version that drove Codex is preserved on the `codex-support` branch.
@@ -492,6 +493,26 @@ A relay that spawns `claude -p` on a starved VM looks exactly like a dead bot: t
 
 `bin/doctor` prints the host's available memory and swap alongside the dependency checks.
 
+## Background tasks (`bin/bg`)
+
+A relay run is one-shot — a Bash call is capped at 5 minutes and a new message kills the run in progress — so the agent starts long work in the background and manages it from later turns. `bin/bg` is how it does both:
+
+```bash
+bin/bg start ep12-render --cwd ~/video -- bash render.sh ep12     # add --chat <id> --thread <id> for a group topic
+bin/bg list | status <name> | logs <name>
+bin/bg stop <name> | restart <name>
+```
+
+- **Every task has a name and a record** (`data/bg/<name>/`: command, log, how it ended), so `list` and `status` say what is running, what finished, and what failed with which exit code. A task whose supervisor vanished (host reboot, OOM kill) is detected and reported as *lost* rather than left looking alive.
+- **The task reports its own outcome** to the chat or topic it was started for — success or failure, with the exit status and the last log lines — through `bin/notify`. A task the agent stopped reports nothing.
+- **Stop and restart act on the whole task.** It runs in its own process group under a small supervisor; `stop` signals that recorded group and any descendants that left it (SIGTERM, then SIGKILL after `BG_STOP_GRACE`, default 10 s) — never a name pattern, so it cannot hit the agent's own run or leave half a task carrying on. It refuses to run from inside the task it would kill.
+- **Shell scripts run from a frozen copy**, so the agent editing a script cannot corrupt a task that is executing it; `restart` applies the edit. Scripts that read their own location, or are named inside a quoted command line, run in place and are flagged as such.
+- **Before each run the relay tells the agent what is running** (name, age, where it reports, scripts not to edit), any outcome that could not be delivered to Telegram, and — in a group topic, where `bin/notify` does not queue agent context — what reported there since the agent's last turn.
+
+Related hardening: the relay hands the prompt to `claude -p` on **stdin**, not as an argument. A process's arguments are what `pkill -f` matches, so with the prompt in argv a pattern kill for any word in the user's message would also match — and kill — the agent's own run.
+
+`AGENTS.md` tells the agent to use `bin/bg` instead of `nohup`/`pkill`; the full contract is in [docs/background-tasks.md](docs/background-tasks.md). The tests (`bun test server`) run on Ubuntu for every PR (`.github/workflows/ci.yml`), because the `bin/bg` tests drive real processes and the relay runs on Linux.
+
 ## Getting photos and files back
 
 The agent's final reply is text, but it can send images and files to the chat
@@ -550,7 +571,7 @@ Everything is stored in `data/app.db` (SQLite). Two tables:
 - `settings` — key/value store (bot token, chat ID, group link, session ID, relay enabled flag)
 - `message_log` — recent in/out messages shown on the dashboard
 
-Photos sent via Telegram land in `data/incoming/` (also gitignored). `data/previews.json` is `bin/preview`'s registry of running preview servers. To wipe state, stop the process, delete `data/app.db*` and `data/incoming/`, and restart — or use **Reset everything** in the dashboard.
+Photos sent via Telegram land in `data/incoming/` (also gitignored). `data/previews.json` is `bin/preview`'s registry of running preview servers; `data/bg/` holds `bin/bg`'s background-task records and logs. To wipe state, stop the process, delete `data/app.db*` and `data/incoming/`, and restart — or use **Reset everything** in the dashboard.
 
 ## Security
 
