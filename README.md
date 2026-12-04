@@ -453,6 +453,8 @@ script is in use.
 - `/queue <message>` — run a message *after* the current task finishes instead of replacing it; `/queue` alone lists the queue, `/queue clear` empties it
 - `/new_session` — start a fresh conversation (forgets prior context)
 - `/engine` — show or switch the active engine (currently only `claude`)
+- `/model` — show or switch the Claude model: `/model opus` (aliases `fable`, `opus`, `sonnet`, `haiku`), `/model <full model id>`, or `/model default` to leave the choice to the CLI
+- `/effort` — show or set the reasoning effort: `/effort low|medium|high|xhigh|max`, or `/effort default`
 - `/skills` — list the agent skills available on this host
 - `/jobs` — list scheduled watcher jobs (recurring checks the agent set up)
 - `/update` — pull the latest relay version, rebuild, and restart

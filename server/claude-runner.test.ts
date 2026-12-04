@@ -11,6 +11,20 @@ describe('claudeArgs', () => {
       '-p', '--permission-mode', 'bypassPermissions', '--output-format', 'json', '--resume', 'sess-1',
     ]);
   });
+
+  test('passes the chosen model and effort, and neither flag when unset', () => {
+    expect(claudeArgs('sess-1', 'opus', 'high')).toEqual([
+      '-p', '--permission-mode', 'bypassPermissions', '--output-format', 'json',
+      '--resume', 'sess-1', '--model', 'opus', '--effort', 'high',
+    ]);
+    expect(claudeArgs(null, 'claude-fable-5-2', null)).toEqual([
+      '-p', '--permission-mode', 'bypassPermissions', '--output-format', 'json',
+      '--model', 'claude-fable-5-2',
+    ]);
+    const bare = claudeArgs(null, null, null);
+    expect(bare).not.toContain('--model');
+    expect(bare).not.toContain('--effort');
+  });
 });
 
 // Runs the real spawn path against a stand-in `claude` on PATH.

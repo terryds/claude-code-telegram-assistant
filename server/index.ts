@@ -50,6 +50,14 @@ import {
   getLastAuthProbe,
   saveAuthProbe,
   clearAuthProbe,
+  getModel,
+  setModel,
+  isModelName,
+  getEffort,
+  setEffort,
+  isEffortLevel,
+  MODEL_ALIASES,
+  EFFORT_LEVELS,
 } from './engine.ts';
 import { getEngine } from './engines.ts';
 import { getPersona, setPersona, isCustomPersona, DEFAULT_PERSONA } from './persona.ts';
@@ -271,6 +279,8 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
       groups: listGroupLinks(),
       engine: getEngineId(),
       engines: ENGINE_IDS.map((id) => ({ id, label: ENGINE_LABELS[id] })),
+      model: getModel(),
+      effort: getEffort(),
       auth: await authSummary(getEngineId()),
     });
   }
@@ -371,6 +381,32 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
     clearAllSessions();
     setEngineId(id);
     return json({ ok: true, engine: id });
+  }
+
+  // Model & effort passed to `claude -p` (--model / --effort). Empty clears.
+  if (p === '/model' && m === 'GET') {
+    return json({
+      model: getModel(),
+      effort: getEffort(),
+      model_aliases: MODEL_ALIASES,
+      effort_levels: EFFORT_LEVELS,
+    });
+  }
+
+  if (p === '/model' && m === 'POST') {
+    const body = await readBody<{ model?: string; effort?: string }>(req);
+    const model = typeof body.model === 'string' ? body.model.trim() : undefined;
+    const effort = typeof body.effort === 'string' ? body.effort.trim() : undefined;
+    // Validate both before saving either.
+    if (model && !isModelName(model)) {
+      return err(400, 'model must be an alias or a model id (one word, or empty to clear)');
+    }
+    if (effort && !isEffortLevel(effort)) {
+      return err(400, `effort must be one of ${EFFORT_LEVELS.join(', ')} (or empty to clear)`);
+    }
+    if (model !== undefined) setModel(model);
+    if (effort !== undefined) setEffort(effort);
+    return json({ ok: true, model: getModel(), effort: getEffort() });
   }
 
   // Read-only inventory for the Capabilities page. Skills and plugins are

@@ -58,6 +58,8 @@ export type GroupLink = {
   topic_name: string | null;
 };
 
+export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
 export type Status = {
   onboarded: boolean;
   bot_token_set: boolean;
@@ -67,6 +69,8 @@ export type Status = {
   groups: GroupLink[];
   engine: EngineId;
   engines: EngineInfo[];
+  model: string | null;
+  effort: EffortLevel | null;
   auth: AuthConfig;
 };
 
@@ -306,6 +310,18 @@ export const api = {
     request<{ ok: true; seconds: number }>('/step-cleanup', {
       method: 'POST',
       body: JSON.stringify({ seconds }),
+    }),
+  modelConfig: () =>
+    request<{
+      model: string | null;
+      effort: EffortLevel | null;
+      model_aliases: string[];
+      effort_levels: EffortLevel[];
+    }>('/model'),
+  setModelConfig: (body: { model?: string; effort?: string }) =>
+    request<{ ok: true; model: string | null; effort: EffortLevel | null }>('/model', {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
   persona: () => request<PersonaInfo>('/persona'),
   setPersona: (persona: string) =>

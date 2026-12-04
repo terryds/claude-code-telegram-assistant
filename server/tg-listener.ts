@@ -39,6 +39,7 @@ import {
 } from './engine.ts';
 import { currentEngine } from './engines.ts';
 import { queueStepMessageCleanup } from './step-cleanup.ts';
+import { effortCommand, modelCommand } from './model-commands.ts';
 import { getPersona, setPersona, resetPersona, isCustomPersona, withPersona } from './persona.ts';
 import {
   formatInterruptedRunNote,
@@ -968,6 +969,18 @@ async function processUpdate(upd: TelegramUpdate, expectedChatId: string | null)
     return;
   }
 
+  // Model and effort are global (like the engine), but unlike it they don't
+  // reset anything: the next run just gets the new flags.
+  if (text === '/model' || text.startsWith('/model ')) {
+    await sendTelegram(modelCommand(text.slice('/model'.length)), { target });
+    return;
+  }
+
+  if (text === '/effort' || text.startsWith('/effort ')) {
+    await sendTelegram(effortCommand(text.slice('/effort'.length)), { target });
+    return;
+  }
+
   if (text === '/persona' || text.startsWith('/persona ')) {
     const arg = text.slice('/persona'.length).trim();
     if (!arg) {
@@ -1125,6 +1138,8 @@ async function processUpdate(upd: TelegramUpdate, expectedChatId: string | null)
         '  /queue &lt;message&gt; — run a message after the current task finishes (instead of replacing it); /queue alone lists the queue, /queue clear empties it',
         '  /new_session — start a fresh conversation',
         '  /engine — show or switch the active engine',
+        '  /model — show or switch the Claude model (fable, opus, sonnet, haiku, or a full id)',
+        '  /effort — show or set the reasoning effort (low, medium, high, xhigh, max)',
         '  /persona — show or customize the assistant\'s persona',
         '  /skills — list the agent skills available on this host',
         '  /jobs — list scheduled watcher jobs (recurring checks)',
@@ -1520,6 +1535,8 @@ export async function applyBotCommands(): Promise<void> {
     { command: 'queue', description: 'Run a message after the current task finishes' },
     { command: 'new_session', description: 'Start a new conversation' },
     { command: 'engine', description: 'Show or switch the active engine' },
+    { command: 'model', description: 'Show or switch the Claude model' },
+    { command: 'effort', description: 'Show or set the reasoning effort' },
     { command: 'persona', description: 'Show or customize the assistant persona' },
     { command: 'skills', description: 'List available agent skills' },
     { command: 'jobs', description: 'List scheduled watcher jobs' },

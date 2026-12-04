@@ -251,6 +251,57 @@ export function authEnv(id: EngineId): Record<string, string> {
   return {};
 }
 
+// ── Model & effort selection ────────────────────────────────────────
+//
+// Global settings passed to `claude -p` as --model / --effort. Empty/absent
+// means "let the CLI use its own default". Changing them does NOT reset
+// sessions — the next turn just runs with the new flags.
+
+const MODEL_KEY = 'claude_model';
+const EFFORT_KEY = 'claude_effort';
+
+/** Common aliases offered in the dashboard; any full model id is also valid. */
+export const MODEL_ALIASES = ['fable', 'opus', 'sonnet', 'haiku'] as const;
+
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type EffortLevel = (typeof EFFORT_LEVELS)[number];
+
+export function isEffortLevel(v: string): v is EffortLevel {
+  return (EFFORT_LEVELS as readonly string[]).includes(v);
+}
+
+/**
+ * A model alias or id as the CLI takes it: one word, not starting with "-"
+ * (which the CLI would read as another flag). Covers aliases (`opus`,
+ * `opus[1m]`), full ids, and Bedrock/Vertex ids and ARNs. Anything else is a
+ * typo ("/model opus please") that would make every following run fail.
+ */
+export function isModelName(v: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]*$/.test(v) && v.length <= 200;
+}
+
+export function getModel(): string | null {
+  const v = getSetting(MODEL_KEY)?.trim();
+  return v && isModelName(v) ? v : null;
+}
+
+export function setModel(model: string): void {
+  const m = model.trim();
+  if (m && isModelName(m)) setSetting(MODEL_KEY, m);
+  else deleteSetting(MODEL_KEY);
+}
+
+export function getEffort(): EffortLevel | null {
+  const v = getSetting(EFFORT_KEY);
+  return v && isEffortLevel(v) ? v : null;
+}
+
+export function setEffort(effort: string): void {
+  const e = effort.trim();
+  if (e && isEffortLevel(e)) setSetting(EFFORT_KEY, e);
+  else deleteSetting(EFFORT_KEY);
+}
+
 /** Current HH:MM:SS, for steps whose source events carry no timestamp. */
 export function nowTs(): string {
   return new Date().toISOString().slice(11, 19);

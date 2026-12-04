@@ -4,6 +4,7 @@ import {
   api,
   type Bookmark,
   type CommitInfo,
+  type EffortLevel,
   type EngineId,
   type FeedEvent,
   type GroupCaptureMode,
@@ -284,6 +285,13 @@ export function Dashboard({ status, onChange }: Props) {
 
       <section>
         <h2 className="font-medium mb-3 text-sm uppercase tracking-wide text-zinc-400">
+          Model
+        </h2>
+        <ModelCard />
+      </section>
+
+      <section>
+        <h2 className="font-medium mb-3 text-sm uppercase tracking-wide text-zinc-400">
           Persona
         </h2>
         <PersonaCard />
@@ -452,6 +460,143 @@ const STEP_CLEANUP_OPTIONS: Array<{ seconds: number; label: string }> = [
   { seconds: 3600, label: '1 hour' },
   { seconds: 7200, label: '2 hours' },
 ];
+
+function ModelCard() {
+  const [model, setModelState] = useState<string | null>(null);
+  const [effort, setEffortState] = useState<EffortLevel | null>(null);
+  const [aliases, setAliases] = useState<string[]>(['fable', 'opus', 'sonnet', 'haiku']);
+  const [efforts, setEfforts] = useState<EffortLevel[]>(['low', 'medium', 'high', 'xhigh', 'max']);
+  const [customModel, setCustomModel] = useState('');
+  const [loaded, setLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async () => {
+    try {
+      const r = await api.modelConfig();
+      setModelState(r.model);
+      setEffortState(r.effort);
+      setAliases(r.model_aliases);
+      setEfforts(r.effort_levels);
+      setCustomModel(r.model && !r.model_aliases.includes(r.model) ? r.model : '');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoaded(true);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const apply = async (body: { model?: string; effort?: string }) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.setModelConfig(body);
+      setModelState(r.model);
+      setEffortState(r.effort);
+      if (body.model !== undefined) {
+        setCustomModel(r.model && !aliases.includes(r.model) ? r.model : '');
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!loaded) {
+    return (
+      <div className="rounded-lg border border-zinc-800 bg-zinc-900/30 p-5 text-sm text-zinc-500">
+        {error ?? 'Loading…'}
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-lg border border-zinc-800 bg-zinc-900/30 p-5 text-sm space-y-4">
+      <p className="text-zinc-400 text-xs">
+        Passed to <code className="text-zinc-300">claude -p</code> as{' '}
+        <code className="text-zinc-300">--model</code> /{' '}
+        <code className="text-zinc-300">--effort</code>. "Default" leaves the choice
+        to the CLI. Changes apply from the next message — no session reset. Also
+        available in chat via <code className="text-zinc-300">/model</code> and{' '}
+        <code className="text-zinc-300">/effort</code>.
+      </p>
+      <div>
+        <div className="text-xs uppercase tracking-wide text-zinc-500 mb-1.5">Model</div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex rounded-lg border border-zinc-700 overflow-hidden text-sm font-medium">
+            {['default', ...aliases].map((m) => (
+              <button
+                key={m}
+                onClick={() => apply({ model: m === 'default' ? '' : m })}
+                disabled={busy}
+                className={[
+                  'px-3 py-1.5 transition-colors disabled:opacity-50',
+                  (m === 'default' && model === null) || model === m
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-zinc-900 text-zinc-400 hover:bg-zinc-800',
+                ].join(' ')}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (customModel.trim()) apply({ model: customModel.trim() });
+            }}
+            className="flex gap-2"
+          >
+            <input
+              value={customModel}
+              onChange={(e) => setCustomModel(e.target.value)}
+              placeholder="full model id…"
+              className="w-56 bg-zinc-950 border border-zinc-700 rounded px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-blue-600"
+            />
+            <button
+              type="submit"
+              disabled={busy || !customModel.trim() || customModel.trim() === model}
+              className="px-3 py-1.5 border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 rounded text-xs disabled:opacity-50"
+            >
+              Use
+            </button>
+          </form>
+        </div>
+        {model && !aliases.includes(model) && (
+          <p className="text-zinc-500 text-xs mt-1.5">
+            Using custom model <code className="text-zinc-300">{model}</code>
+          </p>
+        )}
+      </div>
+      <div>
+        <div className="text-xs uppercase tracking-wide text-zinc-500 mb-1.5">Effort</div>
+        <div className="inline-flex rounded-lg border border-zinc-700 overflow-hidden text-sm font-medium">
+          {['default', ...efforts].map((l) => (
+            <button
+              key={l}
+              onClick={() => apply({ effort: l === 'default' ? '' : l })}
+              disabled={busy}
+              className={[
+                'px-3 py-1.5 transition-colors disabled:opacity-50',
+                (l === 'default' && effort === null) || effort === l
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-zinc-900 text-zinc-400 hover:bg-zinc-800',
+              ].join(' ')}
+            >
+              {l}
+            </button>
+          ))}
+        </div>
+      </div>
+      {error && <p className="text-red-400">{error}</p>}
+    </div>
+  );
+}
 
 function StepCleanupCard() {
   const [seconds, setSeconds] = useState<number | null>(null);

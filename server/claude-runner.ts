@@ -6,7 +6,15 @@ import type {
   EngineResult,
   OnStep,
 } from './engine.ts';
-import { ENGINE_LABELS, authEnv, getApiKey, getAuthMethod, usesHostLogin } from './engine.ts';
+import {
+  ENGINE_LABELS,
+  authEnv,
+  getApiKey,
+  getAuthMethod,
+  getEffort,
+  getModel,
+  usesHostLogin,
+} from './engine.ts';
 import { describeDeadline, readClaudeCredential } from './claude-credentials.ts';
 import { watchSession } from './claude-stream.ts';
 
@@ -54,9 +62,15 @@ export function bashTimeoutEnv(): Record<string, string> {
  * (It also lifts the kernel's argument-size limit off long prompts, and a
  * prompt beginning with "-" can no longer be read as a flag.)
  */
-export function claudeArgs(sessionId: string | null): string[] {
+export function claudeArgs(
+  sessionId: string | null,
+  model: string | null = null,
+  effort: string | null = null
+): string[] {
   const args = ['-p', '--permission-mode', 'bypassPermissions', '--output-format', 'json'];
   if (sessionId) args.push('--resume', sessionId);
+  if (model) args.push('--model', model);
+  if (effort) args.push('--effort', effort);
   return args;
 }
 
@@ -74,7 +88,7 @@ export async function runClaudeHeadless(
     return { ok: false, error: 'Stopped before starting.', aborted: true };
   }
 
-  const args = claudeArgs(sessionId);
+  const args = claudeArgs(sessionId, getModel(), getEffort());
 
   let proc;
   try {
