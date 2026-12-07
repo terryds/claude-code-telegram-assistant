@@ -31,8 +31,11 @@ import {
 import { fetchBookmarkMeta } from './bookmark-meta.ts';
 import {
   getBotInfo,
+  getQueueEnd,
   getRecentChats,
   getTelegramConfig,
+  isTokenRejected,
+  sendAs,
   sendTelegram,
   sendTelegramPlain,
   sendTelegramRich,
@@ -93,7 +96,10 @@ import {
   stopAllRuns,
   applyBotCommands,
   skipBacklog,
+  getPollError,
+  restartPolling,
 } from './tg-listener.ts';
+import { botIdFromToken, replaceBotToken, tokenHint, USERNAME_KEY } from './telegram-token.ts';
 import { setDashboardPort } from './dashboard-url.ts';
 import { hostLoginExpiresAt } from './claude-credentials.ts';
 import { startAuthExpiryWatch } from './auth-watch.ts';
@@ -267,14 +273,26 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
 
   if (p === '/status' && m === 'GET') {
     const cfg = getTelegramConfig();
-    const bot = cfg.botToken
-      ? await getBotInfo(cfg.botToken).then((r) => (r.ok ? r.bot : null))
-      : null;
+    const info = cfg.botToken ? await getBotInfo(cfg.botToken) : null;
+    const bot = info?.ok ? info.bot : null;
+    // Remember the name, so the dashboard can still say which bot this is
+    // once Telegram stops accepting the token.
+    if (bot && getSetting(USERNAME_KEY) !== bot.username) setSetting(USERNAME_KEY, bot.username);
     return json({
       onboarded: isOnboarded(),
       bot_token_set: Boolean(cfg.botToken),
       chat_id: cfg.chatId,
       bot,
+      // The token itself never leaves the server — only its last characters.
+      token_hint: cfg.botToken ? tokenHint(cfg.botToken) : null,
+      // Telegram said no to the stored token: it was revoked in @BotFather.
+      token_rejected: Boolean(info && isTokenRejected(info)),
+      bot_error: info && !info.ok ? info.error : null,
+      bot_id: bot ? String(bot.id) : cfg.botToken ? botIdFromToken(cfg.botToken) : null,
+      bot_username: bot?.username ?? getSetting(USERNAME_KEY),
+      // Why incoming messages are not arriving although the token is fine
+      // (another program polling this bot, a webhook left set).
+      poll_error: bot ? getPollError() : null,
       relay_enabled: isRelayEnabled(),
       groups: listGroupLinks(),
       engine: getEngineId(),
@@ -474,6 +492,56 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
     deleteSetting('telegram_chat_id');
     deleteSetting('telegram_update_offset');
     return json({ ok: true, bot: r.bot });
+  }
+
+  // Replace the bot token after onboarding (it was revoked in @BotFather, or
+  // the relay should run as another bot) without the "Reset everything" that
+  // used to be the only way. What is kept and what is replaced:
+  // server/telegram-token.ts.
+  if (p === '/telegram/token' && m === 'POST') {
+    if (!isOnboarded()) return err(409, 'Finish onboarding first');
+    const body = await readBody<{ token?: unknown; allow_switch?: unknown }>(req);
+    const r = await replaceBotToken(
+      typeof body.token === 'string' ? body.token : '',
+      { allowSwitch: body.allow_switch === true },
+      {
+        get: getSetting,
+        set: setSetting,
+        del: deleteSetting,
+        lookup: async (token) => {
+          const info = await getBotInfo(token);
+          return info.ok
+            ? { ok: true, bot: info.bot }
+            : { ok: false, error: info.error, rejected: isTokenRejected(info) };
+        },
+        queueEnd: getQueueEnd,
+        greet: (token, chatId) =>
+          sendAs(
+            token,
+            chatId,
+            '👋 The relay now runs as this bot (switched from the dashboard). Message me here from now on — your conversation carries over.'
+          ),
+      }
+    );
+    if (!r.ok) return err(r.status, r.error);
+    if (!r.applied) return json({ applied: false, reason: r.reason, current: r.current, bot: r.bot });
+    // The long poll still out belongs to the old token; start over with the
+    // new one now rather than when it times out.
+    restartPolling();
+    // Slash commands and the dashboard link in the profile are stored per
+    // bot — a bot the relay has just switched to has neither.
+    if (r.switched && isRelayEnabled()) applyBotCommands().catch(() => {});
+    console.log(
+      `[telegram] bot token ${r.unchanged ? 're-applied' : 'replaced'} from the dashboard — @${r.bot.username}` +
+        (r.switched ? ' (switched to a different bot)' : '')
+    );
+    return json({
+      applied: true,
+      unchanged: r.unchanged,
+      switched: r.switched,
+      chat_reachable: r.chat_reachable,
+      bot: r.bot,
+    });
   }
 
   // QR onboarding (managed bots): mint a pairing at the setup service, show
@@ -755,6 +823,7 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
     stopAllRuns();
     setRelayEnabled(false);
     deleteSetting('telegram_bot_token');
+    deleteSetting(USERNAME_KEY);
     deleteSetting('telegram_chat_id');
     clearAllSessions();
     deleteSetting('captured_chat_id');
