@@ -65,6 +65,17 @@ export type Status = {
   bot_token_set: boolean;
   chat_id: string | null;
   bot: BotInfo | null;
+  /** Last characters of the stored bot token ("••••abcd") — the token itself is never sent. */
+  token_hint: string | null;
+  /** Telegram said no to the stored token: it was revoked in @BotFather. */
+  token_rejected: boolean;
+  /** Why `bot` is null, when Telegram could not be asked or said no. */
+  bot_error: string | null;
+  /** Known even when the token is rejected (read from the token / remembered). */
+  bot_id: string | null;
+  bot_username: string | null;
+  /** Why incoming messages are not arriving although the token is accepted. */
+  poll_error: string | null;
   relay_enabled: boolean;
   groups: GroupLink[];
   engine: EngineId;
@@ -73,6 +84,23 @@ export type Status = {
   effort: EffortLevel | null;
   auth: AuthConfig;
 };
+
+export type ReplaceTokenResult =
+  /** A valid token of another bot — nothing changed; resend with allow_switch to go ahead. */
+  | {
+      applied: false;
+      reason: 'different_bot';
+      current: { id: string | null; username: string | null };
+      bot: BotInfo;
+    }
+  | {
+      applied: true;
+      unchanged: boolean;
+      switched: boolean;
+      /** After a switch: could the new bot write to the linked chat? Null otherwise. */
+      chat_reachable: boolean | null;
+      bot: BotInfo;
+    };
 
 export type SkillInfo = {
   name: string;
@@ -333,6 +361,11 @@ export const api = {
     request<{ ok: true; bot: BotInfo }>('/onboarding/save-token', {
       method: 'POST',
       body: JSON.stringify({ token }),
+    }),
+  replaceToken: (token: string, allowSwitch = false) =>
+    request<ReplaceTokenResult>('/telegram/token', {
+      method: 'POST',
+      body: JSON.stringify({ token, allow_switch: allowSwitch }),
     }),
   qrStart: () => request<QrPairing>('/onboarding/qr/start', { method: 'POST' }),
   qrPoll: (id: string) => request<QrPollResult>(`/onboarding/qr/${id}`),

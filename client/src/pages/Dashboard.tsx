@@ -16,6 +16,7 @@ import {
 } from '../api';
 import { AgentAuth, AuthStatusStrip, timeAgo } from '../components/AgentAuth';
 import { Nav } from '../components/Nav';
+import { TelegramConnectionCard, TelegramTokenStrip } from '../components/TelegramConnection';
 
 type Props = { status: Status; onChange: () => void };
 
@@ -136,6 +137,8 @@ export function Dashboard({ status, onChange }: Props) {
                 </a>{' '}
                 · chat <code className="text-zinc-300">{status.chat_id}</code>
               </>
+            ) : status.token_rejected ? (
+              'Bot offline — Telegram rejected its token'
             ) : (
               'No bot connected'
             )}
@@ -197,6 +200,7 @@ export function Dashboard({ status, onChange }: Props) {
       </header>
 
       <div className="space-y-2">
+        <TelegramTokenStrip status={status} />
         <AuthStatusStrip engine={status.engine} label={engineLabel} />
         <UpdateStatusStrip />
       </div>
@@ -263,6 +267,13 @@ export function Dashboard({ status, onChange }: Props) {
             Clear bot token, chat link, and session.
           </div>
         </button>
+      </section>
+
+      <section id="telegram" className="scroll-mt-6">
+        <h2 className="font-medium mb-3 text-sm uppercase tracking-wide text-zinc-400">
+          Telegram connection
+        </h2>
+        <TelegramConnectionCard status={status} onChange={onChange} />
       </section>
 
       <section id="auth" className="scroll-mt-6">
