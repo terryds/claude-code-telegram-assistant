@@ -39,12 +39,14 @@
 #
 # Env: RELAY_DB overrides the settings DB path; RELAY_URL overrides the relay
 # base URL (default: tries http://127.0.0.1:$PORT, then :8000, then :3000);
-# NOTIFY_TOKEN is forwarded as X-Notify-Token if the relay requires one.
+# NOTIFY_TOKEN is forwarded as X-Notify-Token if the relay requires one;
+# TELEGRAM_API points the direct path at a stand-in Bot API server (tests).
 
 set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DB="${RELAY_DB:-$REPO_DIR/data/app.db}"
+TG_API="${TELEGRAM_API:-https://api.telegram.org}"
 
 CHAT_ID=""
 CHAT_OVERRIDE=0
@@ -147,9 +149,9 @@ relay_send() {
 record_direct() {
   [ "$DEFAULT_CHAT" = 1 ] || return 0
   [ "$DRY_RUN" = 0 ] || return 0
-  local now esc text="${1:-$ORIG_MSG}"
+  local now esc q="'" text="${1:-$ORIG_MSG}"
   now="$(($(date +%s) * 1000))"
-  esc="${text//\'/\'\'}"
+  esc="${text//$q/$q$q}" # via $q: bash 3.2 keeps the backslashes of a literal \'
   sqlite3 "$DB" "
     CREATE TABLE IF NOT EXISTS pending_context (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,14 +190,17 @@ load_direct_config() {
 #
 # send_attachment <method> <field> <src> <caption> → 0 if accepted; $RESP.
 send_attachment() {
-  local method="$1" field="$2" src="$3" caption="$4" value
+  local method="$1" field="$2" src="$3" caption="$4"
+  # --form-string wherever the value is text: -F cuts a value at `;` (a URL
+  # like …/img;v=2.png arrived as …/img) and reads a leading @ or < as a file
+  # to upload (--chat @channelname).
+  local args=(--form-string "chat_id=$CHAT_ID")
   case "$src" in
-    http://*|https://*) value="$src" ;;
+    http://*|https://*) args+=(--form-string "$field=$src") ;;
     # curl -F reads `;` and `,` in an @path as option separators — quote it.
-    *) value="@\"${src//\"/\\\"}\"" ;;
+    *) args+=(-F "$field=@\"${src//\"/\\\"}\"") ;;
   esac
-  local args=(-F "chat_id=$CHAT_ID" -F "$field=$value")
-  [ -z "$THREAD_ID" ] || args+=(-F "message_thread_id=$THREAD_ID")
+  [ -z "$THREAD_ID" ] || args+=(--form-string "message_thread_id=$THREAD_ID")
   if [ -n "$caption" ]; then
     # --form-string: a caption starting with @ or < must not be read as a file.
     args+=(--form-string "caption=$caption")
@@ -206,7 +211,7 @@ send_attachment() {
     return 0
   fi
   RESP="$(curl -s --max-time 180 -X POST \
-    "https://api.telegram.org/bot${TOKEN}/$method" "${args[@]}")"
+    "$TG_API/bot${TOKEN}/$method" "${args[@]}")"
   echo "$RESP" | jq -e '.ok == true' >/dev/null 2>&1
 }
 
@@ -262,7 +267,7 @@ MAX_MD=30000
 # tg_post <method> <body> → 0 if Telegram accepted; response in $RESP.
 tg_post() {
   RESP="$(curl -s --max-time 15 -X POST \
-    "https://api.telegram.org/bot${TOKEN}/$1" \
+    "$TG_API/bot${TOKEN}/$1" \
     -H 'Content-Type: application/json' -d "$2")"
   echo "$RESP" | jq -e '.ok == true' >/dev/null 2>&1
 }
