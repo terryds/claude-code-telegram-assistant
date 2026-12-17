@@ -404,9 +404,15 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
     if (effort && !isEffortLevel(effort)) {
       return err(400, `effort must be one of ${EFFORT_LEVELS.join(', ')} (or empty to clear)`);
     }
-    if (model !== undefined) setModel(model);
+    const sync = model === undefined ? null : setModel(model);
     if (effort !== undefined) setEffort(effort);
-    return json({ ok: true, model: getModel(), effort: getEffort() });
+    return json({
+      ok: true,
+      model: getModel(),
+      effort: getEffort(),
+      // Claude Code's settings file could not follow; the relay's setting did.
+      settings_error: sync && !sync.ok ? `${sync.path}: ${sync.error}` : null,
+    });
   }
 
   // Read-only inventory for the Capabilities page. Skills and plugins are

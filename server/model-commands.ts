@@ -16,11 +16,12 @@ import {
   setEffort,
   setModel,
 } from './engine.ts';
+import type { SettingsSync } from './claude-settings.ts';
 
 /** Where the settings are read and written; swapped out in tests. */
 export type ModelSettings = {
   getModel: () => string | null;
-  setModel: (model: string) => void;
+  setModel: (model: string) => SettingsSync;
   getEffort: () => string | null;
   setEffort: (effort: string) => void;
 };
@@ -32,6 +33,25 @@ function escapeHtml(s: string): string {
 }
 
 const code = (s: string) => `<code>${escapeHtml(s)}</code>`;
+
+/** The reply to a model change: what now applies, and to what. */
+function modelChangeReply(model: string | null, sync: SettingsSync): string {
+  const failed = sync.ok ? '' : `${code(sync.path)} could not be updated (${escapeHtml(sync.error)})`;
+  if (model) {
+    return [
+      `✅ <b>Model set to ${code(model)}.</b> Takes effect from the next message.`,
+      sync.ok
+        ? "Also saved as the default in this host's Claude Code settings: background jobs and terminal sessions use it too, unless they pick their own model."
+        : `⚠️ This applies to this chat only. ${failed}, so background jobs that run <code>claude -p</code> keep the model they had.`,
+    ].join('\n');
+  }
+  return [
+    '✅ <b>Model setting cleared.</b>',
+    sync.ok
+      ? "⚠️ New conversations and background jobs now use your Claude account's default model, which <b>may be Fable</b> and use up your limits faster. To choose one yourself, send e.g. /model opus"
+      : `⚠️ ${failed}, so a model set there still applies to new conversations and background jobs.`,
+  ].join('\n');
+}
 
 const isClear = (v: string) => v === 'default' || v === 'clear' || v === 'reset';
 
@@ -49,12 +69,11 @@ export function modelCommand(arg: string, settings: ModelSettings = savedSetting
       '  /model &lt;full model id&gt;',
       '  /model default — let the CLI choose',
       '',
-      '<i>Takes effect from the next message — the conversation is kept. See /effort for the reasoning effort.</i>',
+      '<i>Applies to this chat and to background jobs on this host. Takes effect from the next message — the conversation is kept. See /effort for the reasoning effort.</i>',
     ].join('\n');
   }
   if (isClear(value.toLowerCase())) {
-    settings.setModel('');
-    return '✅ <b>Model reset to the CLI default.</b>';
+    return modelChangeReply(null, settings.setModel(''));
   }
   if (!isModelName(value)) {
     return `⚠️ ${code(value)} doesn't look like a model. Use an alias (${MODEL_ALIASES.map(code).join(', ')}), a full model id, or <code>default</code>.`;
@@ -62,8 +81,7 @@ export function modelCommand(arg: string, settings: ModelSettings = savedSetting
   // Aliases are lowercase; a full id is kept exactly as typed.
   const lower = value.toLowerCase();
   const model = (MODEL_ALIASES as readonly string[]).includes(lower) ? lower : value;
-  settings.setModel(model);
-  return `✅ <b>Model set to ${code(model)}.</b> Takes effect from the next message.`;
+  return modelChangeReply(model, settings.setModel(model));
 }
 
 export function effortCommand(arg: string, settings: ModelSettings = savedSettings): string {

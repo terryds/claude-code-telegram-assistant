@@ -20,6 +20,10 @@ the user's Telegram. Read this whole file before writing or registering one.
    ("does the issue tracker look on fire?"). The script is just the
    `claude -p` call. Tell the user every firing bills an agent turn.
 
+In tiers 2 and 3, plain `claude -p` runs on the model the user chose with
+`/model` (the relay writes it to `~/.claude/settings.json`). Add `--model` only
+when the job should use a different one.
+
 ## Setting one up
 
 ```bash

@@ -1,12 +1,16 @@
 import { describe, expect, test } from 'bun:test';
+import type { SettingsSync } from './claude-settings.ts';
 import { isModelName } from './engine.ts';
 import { effortCommand, modelCommand, type ModelSettings } from './model-commands.ts';
 
-function memorySettings(model: string | null = null, effort: string | null = null) {
+const synced: SettingsSync = { ok: true, path: '/h/.claude/settings.json' };
+const notSynced: SettingsSync = { ok: false, path: '/h/.claude/settings.json', error: 'no <access>' };
+
+function memorySettings(model: string | null = null, effort: string | null = null, sync = synced) {
   const state = { model, effort };
   const settings: ModelSettings = {
     getModel: () => state.model,
-    setModel: (m) => { state.model = m || null; },
+    setModel: (m) => { state.model = m || null; return sync; },
     getEffort: () => state.effort,
     setEffort: (e) => { state.effort = e || null; },
   };
@@ -38,12 +42,28 @@ describe('/model', () => {
     }
   });
 
-  test('default, clear and reset go back to the CLI default', () => {
+  test('default, clear and reset clear it, and warn what applies then', () => {
     for (const word of ['default', 'clear', 'RESET']) {
       const { state, settings } = memorySettings('opus');
-      expect(modelCommand(word, settings)).toContain('reset to the CLI default');
+      const reply = modelCommand(word, settings);
+      expect(reply).toContain('Model setting cleared');
+      expect(reply).toContain('may be Fable');
       expect(state.model).toBeNull();
     }
+  });
+
+  test('says what the change reaches, and escapes why the settings file could not follow', () => {
+    expect(modelCommand('opus', memorySettings().settings)).toContain('background jobs and terminal sessions use it too');
+
+    const { state, settings } = memorySettings(null, null, notSynced);
+    const partial = modelCommand('opus', settings);
+    expect(partial).toContain('this chat only');
+    expect(partial).toContain('no &lt;access&gt;');
+    expect(state.model).toBe('opus');
+
+    const cleared = modelCommand('default', settings);
+    expect(cleared).toContain('still applies');
+    expect(cleared).not.toContain('Fable');
   });
 
   test('refuses what cannot be a model, keeps the current one, and escapes the echo', () => {

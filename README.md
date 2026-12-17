@@ -453,7 +453,7 @@ script is in use.
 - `/queue <message>` — run a message *after* the current task finishes instead of replacing it; `/queue` alone lists the queue, `/queue clear` empties it
 - `/new_session` — start a fresh conversation (forgets prior context)
 - `/engine` — show or switch the active engine (currently only `claude`)
-- `/model` — show or switch the Claude model: `/model opus` (aliases `fable`, `opus`, `sonnet`, `haiku`), `/model <full model id>`, or `/model default` to leave the choice to the CLI
+- `/model` — show or switch the Claude model: `/model opus` (aliases `fable`, `opus`, `sonnet`, `haiku`), `/model <full model id>`, or `/model default` to clear it. Also written as `model` to `~/.claude/settings.json`, so scheduled jobs, background tasks and terminal sessions on this host that don't pick a model use the same one. With none set they use your account's default, which may be Fable. Several relays under one user share that file, so there the last `/model` decides for background jobs; each relay's chats keep their own model.
 - `/effort` — show or set the reasoning effort: `/effort low|medium|high|xhigh|max`, or `/effort default`
 - `/skills` — list the agent skills available on this host
 - `/jobs` — list scheduled watcher jobs (recurring checks the agent set up)

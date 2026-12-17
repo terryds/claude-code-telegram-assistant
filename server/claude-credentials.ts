@@ -32,7 +32,8 @@ export function invalidateCredentialCache(): void {
   cache = null;
 }
 
-function configDir(): string {
+/** Where Claude Code keeps its user-level files on this host. */
+export function claudeConfigDir(): string {
   return process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), '.claude');
 }
 
@@ -80,7 +81,7 @@ async function readKeychain(): Promise<string | null> {
 
 async function readFile(): Promise<string | null> {
   try {
-    const f = Bun.file(join(configDir(), '.credentials.json'));
+    const f = Bun.file(join(claudeConfigDir(), '.credentials.json'));
     return (await f.exists()) ? await f.text() : null;
   } catch {
     return null;

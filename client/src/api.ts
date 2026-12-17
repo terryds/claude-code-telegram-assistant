@@ -319,7 +319,12 @@ export const api = {
       effort_levels: EffortLevel[];
     }>('/model'),
   setModelConfig: (body: { model?: string; effort?: string }) =>
-    request<{ ok: true; model: string | null; effort: EffortLevel | null }>('/model', {
+    request<{
+      ok: true;
+      model: string | null;
+      effort: EffortLevel | null;
+      settings_error: string | null;
+    }>('/model', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

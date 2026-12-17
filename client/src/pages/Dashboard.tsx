@@ -467,6 +467,7 @@ function ModelCard() {
   const [aliases, setAliases] = useState<string[]>(['fable', 'opus', 'sonnet', 'haiku']);
   const [efforts, setEfforts] = useState<EffortLevel[]>(['low', 'medium', 'high', 'xhigh', 'max']);
   const [customModel, setCustomModel] = useState('');
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -499,6 +500,7 @@ function ModelCard() {
       setEffortState(r.effort);
       if (body.model !== undefined) {
         setCustomModel(r.model && !aliases.includes(r.model) ? r.model : '');
+        setSettingsError(r.settings_error);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -520,8 +522,9 @@ function ModelCard() {
       <p className="text-zinc-400 text-xs">
         Passed to <code className="text-zinc-300">claude -p</code> as{' '}
         <code className="text-zinc-300">--model</code> /{' '}
-        <code className="text-zinc-300">--effort</code>. "Default" leaves the choice
-        to the CLI. Changes apply from the next message — no session reset. Also
+        <code className="text-zinc-300">--effort</code>. The model is also saved in this
+        host's Claude Code settings, so background jobs and terminal sessions use it
+        too. Changes apply from the next message — no session reset. Also
         available in chat via <code className="text-zinc-300">/model</code> and{' '}
         <code className="text-zinc-300">/effort</code>.
       </p>
@@ -570,6 +573,18 @@ function ModelCard() {
         {model && !aliases.includes(model) && (
           <p className="text-zinc-500 text-xs mt-1.5">
             Using custom model <code className="text-zinc-300">{model}</code>
+          </p>
+        )}
+        {model === null && (
+          <p className="text-amber-400 text-xs mt-1.5">
+            No model chosen: new chats use this host's Claude Code settings, or your
+            account's default, which may be Fable and use up your limits faster.
+          </p>
+        )}
+        {settingsError && (
+          <p className="text-amber-400 text-xs mt-1.5">
+            Saved for chats only. Background jobs keep the model they had, because the
+            Claude Code settings could not be updated: {settingsError}
           </p>
         )}
       </div>
