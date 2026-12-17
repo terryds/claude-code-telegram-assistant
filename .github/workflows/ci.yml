@@ -35,6 +35,8 @@ jobs:
           bun --version
           bash --version | head -1
           jq --version
+          curl --version | head -1
+          sqlite3 --version
           ps --version
           python3 --version
 
