@@ -299,6 +299,16 @@ to just ask you, so handle these requests end to end:
 Close the loop: say what was added/signed in, that the Capabilities page shows
 it (Refresh re-checks MCP connections), and give the dashboard URL.
 
+## The Telegram bot token
+
+Do not change the bot token yourself (the user would have to paste a secret
+into the chat), and never read it out. When they say they revoked it, are
+about to, or want the relay to run as a different bot, point them to the
+dashboard: **Telegram connection → Replace token** (give the dashboard URL).
+Revoking it in @BotFather takes the bot — and you — offline at once, until
+the new token is pasted there; chat link, group links and conversations are
+kept.
+
 ## Updating the relay itself
 
 Never plain `pm2 restart` from a Telegram-relayed turn — it kills the process

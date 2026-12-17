@@ -271,6 +271,27 @@ function getOffset(): number {
 
 let listenerLoopRunning = false;
 
+// The long poll in flight, so a token change does not have to wait out its
+// 25 seconds.
+let pollAbort: AbortController | null = null;
+// Why the last getUpdates failed, or null once one has succeeded. The
+// dashboard shows it: a token Telegram accepts is not yet a bot that receives
+// messages (another program polling the same bot, a webhook left set).
+let pollError: string | null = null;
+
+export function getPollError(): string | null {
+  return pollError;
+}
+
+/**
+ * The bot token was replaced: drop the long poll that is still running with
+ * the old one, so the loop starts over with the new token at once.
+ */
+export function restartPolling(): void {
+  pollError = null;
+  pollAbort?.abort();
+}
+
 export function startListener(): void {
   if (listenerLoopRunning) return;
   listenerLoopRunning = true;
@@ -736,12 +757,22 @@ async function loop(): Promise<void> {
       continue;
     }
 
-    const r = await getUpdatesRaw(getOffset(), 25);
+    const abort = new AbortController();
+    pollAbort = abort;
+    const r = await getUpdatesRaw(getOffset(), 25, abort.signal);
+    pollAbort = null;
+    // The token was replaced while this poll was out. Whatever came back
+    // belongs to the token (possibly the bot) the relay just left: storing
+    // its update ids as the offset would point the new bot's queue at the
+    // old bot's numbers. Nothing is acknowledged, so nothing is lost.
+    if (abort.signal.aborted || getTelegramConfig().botToken !== botToken) continue;
     if (!r.ok) {
+      pollError = r.error;
       console.error(`[tg-listener] getUpdates failed: ${r.error}`);
       await sleep(5000);
       continue;
     }
+    pollError = null;
     if (r.updates.length === 0) continue;
 
     for (const upd of r.updates) {

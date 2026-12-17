@@ -183,6 +183,15 @@ Older installs signed in via `claude setup-token`, which stored a token in
 `CLAUDE_CODE_OAUTH_TOKEN` while present), and a new **Sign in with Claude**
 clears it in favor of the machine-wide login.
 
+## Replacing the bot token
+
+The dashboard's **Telegram connection** card shows which bot the relay runs as, whether it is connected, and the last four characters of the stored token. **Replace token** swaps the token without the full **Reset everything**:
+
+- **You revoked the token** (@BotFather → `/mybots` → your bot → API Token → Revoke current token). The old token stops working at once and the bot goes offline — so you cannot ask the agent to fix it over Telegram; the dashboard is the way back in, and it shows a red banner while Telegram rejects the stored token. Paste the new token: only the token changes. Your chat link, group links and every conversation stay, and the bot is back within seconds, no restart.
+- **You want the relay to run as a different bot.** Paste that bot's token; because it belongs to another bot, the dashboard asks you to confirm the switch before anything changes (a token copied from the wrong bot must not quietly move the relay). Your chat link, group links and conversations are kept. You message the new bot from then on — press Start on it first, a bot cannot write to you before that — and add it to your linked groups. Messages that were already waiting for that bot are skipped, not run.
+
+A token is checked with Telegram before it is stored; a rejected or unverifiable one changes nothing. The token is never displayed or returned by the API. If the card says **Not receiving messages**, the token is fine but another program is reading this bot's messages (or a webhook is set on it) — stop that one.
+
 ## Adding MCP servers, connectors and skills
 
 The dashboard's **Capabilities** page lists what the host's Claude Code can
@@ -597,7 +606,7 @@ If either of those falls over, the attacker has shell.
 
 ### The dashboard has no built-in authentication
 
-Anyone who can open the dashboard URL can hit **Reset everything**, re-onboard with their own bot token / chat ID, and get shell. **Do not expose port 3000 to the public internet directly.** Use one of:
+Anyone who can open the dashboard URL can hit **Reset everything**, re-onboard with their own bot token / chat ID (or point the relay at their bot with **Replace token**), and get shell. **Do not expose port 3000 to the public internet directly.** Use one of:
 
 - An SSH tunnel (no public exposure at all — recommended for personal use)
 - A reverse proxy with HTTP basic auth (see the Nginx snippet above)
@@ -621,7 +630,7 @@ Mitigations:
 
 - **Telegram Bot API**: every incoming/outgoing message goes through Telegram's servers (they can read it).
 - **Claude**: Claude Code uses your local credentials and sends prompts to Anthropic's API.
-- **Dashboard**: no telemetry, no external calls. The bot token and chat ID never leave the server; the client only ever sees `bot_token_set: true|false`.
+- **Dashboard**: no telemetry, no external calls. The bot token never leaves the server; the client only ever sees `bot_token_set: true|false` and the token's last four characters (`token_hint`).
 
 ### Reporting issues
 

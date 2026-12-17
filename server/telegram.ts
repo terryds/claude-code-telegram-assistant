@@ -128,15 +128,35 @@ export function getTelegramConfig(): TelegramConfig {
   };
 }
 
+// TELEGRAM_API points the Bot API at a stand-in server (trying the dashboard
+// without a real bot). Unset in production.
+const TG_API = (process.env.TELEGRAM_API || 'https://api.telegram.org').replace(/\/+$/, '');
+
 type Ok<T> = { ok: true } & T;
-type Err = { ok: false; error: string };
+/** `status`: the HTTP status, when Telegram answered at all (401 = revoked token). */
+type Err = { ok: false; error: string; status?: number };
+
+/**
+ * Telegram said no to the token itself: 401 for one that was revoked, 404 for
+ * one that never existed. Anything else (network, 5xx, 429) says nothing
+ * about the token.
+ */
+export function isTokenRejected(r: { ok: boolean; status?: number }): boolean {
+  return !r.ok && (r.status === 401 || r.status === 404);
+}
 
 async function call<T>(token: string, path: string): Promise<Ok<{ result: T }> | Err> {
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}${path}`);
+    const res = await fetch(`${TG_API}/bot${token}${path}`, {
+      signal: AbortSignal.timeout(15_000),
+    });
     const data = (await res.json()) as { ok: boolean; result?: T; description?: string };
     if (!data.ok || data.result === undefined) {
-      return { ok: false, error: data.description || `Telegram HTTP ${res.status}` };
+      return {
+        ok: false,
+        error: data.description || `Telegram HTTP ${res.status}`,
+        status: res.status,
+      };
     }
     return { ok: true, result: data.result };
   } catch (err) {
@@ -196,7 +216,7 @@ export async function applyBotDescription(): Promise<boolean> {
   if (!url || !botToken) return false;
   const call = async (method: string, body: object): Promise<boolean> => {
     try {
-      const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      const res = await fetch(`${TG_API}/bot${botToken}/${method}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -260,7 +280,7 @@ export async function sendTelegram(
   if (!botToken || !target) return { ok: false, error: 'Telegram not configured' };
   const html = options.html ?? true;
   try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    const res = await fetch(`${TG_API}/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -297,7 +317,7 @@ export async function deleteTelegramMessage(
   const { botToken } = getTelegramConfig();
   if (!botToken) return { ok: false, error: 'Telegram not configured' };
   try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
+    const res = await fetch(`${TG_API}/bot${botToken}/deleteMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
@@ -425,7 +445,7 @@ export async function sendTelegramRich(
   for (const chunk of splitMarkdown(normalizeMarkdownForTelegram(markdown), MAX_TG_RICH)) {
     let rejection: string;
     try {
-      const res = await fetch(`https://api.telegram.org/bot${botToken}/sendRichMessage`, {
+      const res = await fetch(`${TG_API}/bot${botToken}/sendRichMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -452,7 +472,7 @@ export async function sendChatAction(action: string, target?: SendTarget): Promi
   const dest = target ?? (chatId ? { chatId } : null);
   if (!botToken || !dest) return;
   try {
-    await fetch(`https://api.telegram.org/bot${botToken}/sendChatAction`, {
+    await fetch(`${TG_API}/bot${botToken}/sendChatAction`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -466,16 +486,55 @@ export async function sendChatAction(action: string, target?: SendTarget): Promi
   }
 }
 
+/**
+ * Send a plain message as the bot a given token belongs to — not the stored
+ * one. Used to say hello from a bot the relay has just switched to; false
+ * when Telegram refuses (the user has not pressed Start on that bot yet).
+ */
+export async function sendAs(token: string, chatId: string, text: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${TG_API}/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    return data?.ok === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where a bot's update queue ends: the offset that skips everything already
+ * waiting in it, or null when it is empty. `offset=-1` asks for the last
+ * update only (and drops the ones before it), so this costs one small reply
+ * however long the queue is. Takes the token explicitly — it is asked about a
+ * bot before the relay switches to it.
+ */
+export async function getQueueEnd(
+  token: string
+): Promise<{ ok: true; offset: number | null } | Err> {
+  const r = await call<TelegramUpdate[]>(token, '/getUpdates?offset=-1&timeout=0');
+  if (!r.ok) return r;
+  const last = r.result[r.result.length - 1];
+  return { ok: true, offset: last ? last.update_id + 1 : null };
+}
+
+/** `signal` cuts a long poll short (the token was replaced under it). */
 export async function getUpdatesRaw(
   offset: number,
-  timeoutSeconds = 25
+  timeoutSeconds = 25,
+  signal?: AbortSignal
 ): Promise<{ ok: true; updates: TelegramUpdate[] } | { ok: false; error: string }> {
   const { botToken } = getTelegramConfig();
   if (!botToken) return { ok: false, error: 'Bot token not set' };
   try {
+    const deadline = AbortSignal.timeout((timeoutSeconds + 5) * 1000);
     const res = await fetch(
-      `https://api.telegram.org/bot${botToken}/getUpdates?offset=${offset}&timeout=${timeoutSeconds}`,
-      { signal: AbortSignal.timeout((timeoutSeconds + 5) * 1000) }
+      `${TG_API}/bot${botToken}/getUpdates?offset=${offset}&timeout=${timeoutSeconds}`,
+      { signal: signal ? AbortSignal.any([deadline, signal]) : deadline }
     );
     const data = (await res.json()) as {
       ok: boolean;
@@ -497,7 +556,7 @@ export async function setMyCommands(
   const { botToken } = getTelegramConfig();
   if (!botToken) return { ok: false, error: 'Bot token not set' };
   try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/setMyCommands`, {
+    const res = await fetch(`${TG_API}/bot${botToken}/setMyCommands`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ commands }),
@@ -518,7 +577,7 @@ export async function downloadTelegramFile(
   if (!botToken) return { ok: false, error: 'Bot token not set' };
   try {
     const metaRes = await fetch(
-      `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`
+      `${TG_API}/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`
     );
     const meta = (await metaRes.json()) as {
       ok: boolean;
@@ -529,7 +588,7 @@ export async function downloadTelegramFile(
       return { ok: false, error: meta.description || `getFile HTTP ${metaRes.status}` };
     }
     const fileRes = await fetch(
-      `https://api.telegram.org/file/bot${botToken}/${meta.result.file_path}`
+      `${TG_API}/file/bot${botToken}/${meta.result.file_path}`
     );
     if (!fileRes.ok) return { ok: false, error: `download HTTP ${fileRes.status}` };
     const buf = await fileRes.arrayBuffer();
